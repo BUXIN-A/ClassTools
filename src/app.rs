@@ -32,6 +32,11 @@ const SAVE_INTERVAL: Duration = Duration::from_millis(300);
 /// 管理器默认收在托盘里，这个间隔决定托盘点击与单实例唤醒的最长延迟；
 /// 200ms 在观感上仍是“立即响应”，同时把空闲时的全量重绘次数降为原来的一半。
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// 临时数据清理策略的检查间隔。
+///
+/// 记录在每次取用内容时写入，若每帧都按项数/大小扫描文件会带来无谓 IO；
+/// 这里每 5 分钟按配置检查一次，超限后立即清理。
+const HISTORY_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 /// 托盘菜单：打开管理器。
 const MENU_OPEN: &str = "classtools.open";
 /// 托盘菜单：退出。
@@ -67,6 +72,8 @@ pub struct ClassToolsApp {
     dirty: bool,
     /// 上次保存时间。
     last_save: Instant,
+    /// 上次临时数据清理检查时间。
+    last_history_cleanup: Instant,
     /// 是否已请求退出。
     quit_requested: bool,
     /// 当前已注入的命名字体族（用于检测变化后重建字体定义）。
@@ -110,6 +117,7 @@ impl ClassToolsApp {
             manager_visible: false,
             dirty: false,
             last_save: Instant::now(),
+            last_history_cleanup: Instant::now(),
             quit_requested: false,
             named_fonts: Vec::new(),
         };
@@ -123,6 +131,10 @@ impl ClassToolsApp {
         // 不用 Visible(false)：窗口隐藏后 winit 不再投递重绘消息，主循环会停摆，
         // 托盘与单实例事件都将无法响应。
         egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        // 启动时先按当前配置检查一次临时数据上限，避免上次运行遗留超限记录
+        if let Err(err) = app.history.apply_policy(&app.config.temp) {
+            log::warn!("启动时临时数据清理失败：{err}");
+        }
         log::info!("管理器已就绪（已收进托盘，左键托盘图标打开）");
         app
     }
@@ -350,6 +362,18 @@ impl ClassToolsApp {
         self.save_config();
     }
 
+    /// 按配置定期执行临时数据清理策略（项数/大小上限）。
+    fn maintain_history(&mut self) {
+        if self.last_history_cleanup.elapsed() < HISTORY_CLEANUP_INTERVAL {
+            return;
+        }
+        self.last_history_cleanup = Instant::now();
+        match self.history.apply_policy(&self.config.temp) {
+            Ok(()) => log::debug!("临时数据清理策略已检查"),
+            Err(err) => log::warn!("临时数据清理失败：{err}"),
+        }
+    }
+
     /// 立即保存配置。
     fn save_config(&mut self) {
         self.last_save = Instant::now();
@@ -425,6 +449,7 @@ impl eframe::App for ClassToolsApp {
         }
 
         self.maybe_save();
+        self.maintain_history();
         // 隐藏到托盘后仍需定期唤醒以处理托盘与实例事件
         ctx.request_repaint_after(POLL_INTERVAL);
     }
