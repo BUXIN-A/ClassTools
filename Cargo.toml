@@ -1,0 +1,58 @@
+[package]
+name = "classtools"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.85"
+description = "ClassTools - 倒计时、一言、一文与班级工具"
+authors = ["Bu Xin <buxin0912@qq.com>"]
+license = "MIT"
+repository = "https://github.com/BUXIN-A/ClassTools"
+build = "build.rs"
+
+[[bin]]
+name = "ClassTools"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["clock"] }
+csv = "1.4"
+eframe = { version = "0.32", features = ["wgpu"] }
+egui = "0.32"
+fontdb = "0.24"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+rfd = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tray-icon = "0.24"
+ureq = { version = "3.6", features = ["rustls"] }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Input_Touch",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-registry = "0.101"
+zip = "7.3"
+
+[build-dependencies]
+winresource = "0.1"
+
+# csv / rfd / tray-icon / zip 由后续任务（班级数据、文件选择、托盘、更新）使用，
+# 占位阶段尚未引用，这里关闭 cargo 的未使用依赖提示。
+[lints.cargo]
+unused_dependencies = "allow"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+opt-level = 3

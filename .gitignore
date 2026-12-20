@@ -2,5 +2,17 @@ build/
 build-release/
 dist/
 
+.trae/
 .promotion/
 .screenshots/
+
+# Rust 构建产物
+/target
+*.pdb
+
+# 运行期数据
+/data/
+/temp/
+/log/
+/config.v2.backup.json
+/config.invalid.json
