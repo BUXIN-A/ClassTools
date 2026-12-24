@@ -7,6 +7,7 @@
 
 pub mod floating;
 pub mod icons;
+pub mod layout_check;
 pub mod manager;
 pub mod schema;
 pub mod update;

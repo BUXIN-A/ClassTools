@@ -1,7 +1,8 @@
 //! 一文浮窗：透明无边框、九宫格锚点定位、拖动反算偏移与三种尺寸模式。
 //!
 //! 绘制约定（与倒计时窗口保持一致）：
-//! - 视口完全透明，只填充以配置背景色绘制的圆角矩形，窗口之外不遮挡桌面；
+//! - 视口完全透明，只填充以配置背景色绘制的矩形；圆角由原生窗口区域
+//!   （`core::window::apply_rounded_region`）按 `radius` 裁剪，圆角外直接透出桌面；
 //! - 文本按逻辑像素排版（egui 的 points 已含系统缩放），高 DPI 下尺寸一致；
 //! - 位置统一按“锚点 + 偏移”计算，工作区由 `core::window` 提供物理像素，
 //!   这里按 `pixels_per_point` 换算后使用，避免高 DPI 下偏出屏幕；
@@ -14,7 +15,9 @@ use egui::{
     vec2,
 };
 
-use crate::core::window::{anchor_pos, clamp_to_work_area, primary_work_area};
+use crate::core::window::{
+    anchor_pos, apply_rounded_region, clamp_to_work_area, primary_work_area,
+};
 use crate::ui::floating::{self, FloatingWindow};
 use crate::ui::widgets;
 
@@ -30,8 +33,6 @@ const FAMILY_ARTICLE: &str = "article";
 const PAD_X: f32 = 22.0;
 /// 正文垂直内边距（与旧版一致）。
 const PAD_Y: f32 = 20.0;
-/// 背景圆角（逻辑像素）。
-const CORNER_RADIUS: u8 = 12;
 /// 最小窗口宽度。
 const MIN_WIDTH: f32 = 200.0;
 /// 最小窗口高度。
@@ -92,9 +93,13 @@ impl ArticleWindow {
     ) -> Option<(i32, i32)> {
         let rect = ui.max_rect();
         let painter = ui.painter();
+        let radius = cfg.radius.clamp(0, 60) as u8;
+        // 圆角由原生窗口区域裁剪（见 `core::window::apply_rounded_region`），
+        // 背景填满整个矩形，避免 egui 抗锯齿边缘在黑底上留下暗边。
+        apply_rounded_region(ctx, WINDOW_TITLE, f32::from(radius));
         painter.rect_filled(
             rect,
-            CornerRadius::same(CORNER_RADIUS),
+            CornerRadius::ZERO,
             widgets::parse_color(&cfg.background),
         );
 

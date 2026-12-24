@@ -1,12 +1,11 @@
-//! 60s API 客户端：响应解析、原文链接校验与后台请求（含一次重试）。
+//! 60s API 客户端：响应解析与后台请求（含一次重试）。
 //!
 //! - 接口：`https://60s.viki.moe/v2/60s`，返回 `{ code, message, data }`；
 //! - 指定日期：`https://60s.viki.moe/v2/60s?date=YYYY-MM-DD`（近一年内有效，
 //!   更早的日期接口会回退到当天，因此随机回顾只在过去 365 天内取日期）；
 //! - 单次请求超时 10 秒，失败自动重试一次，含重试的总耗时不超过 20 秒；
 //! - 请求由模块放到后台线程执行，本模块只提供阻塞式 [`fetch`] / [`fetch_date`]；
-//! - 日志只记录失败原因与条目数，不输出完整响应体；
-//! - `link` 字段可能缺失或异常，展示前必须经 [`openable_link`] 校验。
+//! - 日志只记录失败原因与条目数，不输出完整响应体。
 
 use std::time::{Duration, Instant};
 
@@ -22,8 +21,6 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_BUDGET: Duration = Duration::from_secs(20);
 /// 允许的最大尝试次数（首次 + 重试一次）。
 const MAX_ATTEMPTS: usize = 2;
-/// 原文链接允许的最大长度。
-const MAX_LINK_LEN: usize = 2048;
 
 /// 接口 `data` 字段。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -94,31 +91,6 @@ pub fn parse_response(text: &str) -> Result<NewsData, String> {
         return Err("接口未返回新闻内容".to_string());
     }
     Ok(data)
-}
-
-/// 校验原文链接：仅接受带主机名的 `http` / `https` 地址。
-///
-/// 返回去掉首尾空白后的链接；含空白、控制字符或协议不是 http(s) 时返回 `None`。
-pub fn openable_link(link: &str) -> Option<&str> {
-    let url = link.trim();
-    if url.is_empty() || url.len() > MAX_LINK_LEN {
-        return None;
-    }
-    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return None;
-    }
-    let rest = strip_scheme(url)?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (host.contains('.') && host.len() >= 3).then_some(url)
-}
-
-/// 去掉 `http://` 或 `https://` 前缀（大小写不敏感）。
-fn strip_scheme(url: &str) -> Option<&str> {
-    ["https://", "http://"].iter().find_map(|scheme| {
-        let head = url.get(..scheme.len())?;
-        head.eq_ignore_ascii_case(scheme)
-            .then(|| &url[scheme.len()..])
-    })
 }
 
 /// 请求并解析新闻；失败自动重试一次。
@@ -265,39 +237,5 @@ mod tests {
     fn rejects_invalid_json() {
         let err = parse_response("<html>502 Bad Gateway</html>").unwrap_err();
         assert!(err.contains("解析新闻数据失败"), "{err}");
-    }
-
-    #[test]
-    fn openable_link_accepts_http_and_https() {
-        assert_eq!(
-            openable_link(" https://example.com/a?b=1&c=2 "),
-            Some("https://example.com/a?b=1&c=2")
-        );
-        assert_eq!(
-            openable_link("HTTP://news.example.com"),
-            Some("HTTP://news.example.com"),
-            "协议大小写不敏感"
-        );
-    }
-
-    #[test]
-    fn openable_link_rejects_abnormal_text() {
-        for text in [
-            "",
-            "   ",
-            "example.com",
-            "ftp://example.com",
-            "javascript:alert(1)",
-            "https://",
-            "https://example.com/a b",
-            "https://exa\tmple.com",
-            "https:///path",
-            "不是链接",
-        ] {
-            assert_eq!(openable_link(text), None, "应拒绝：{text:?}");
-        }
-        // 超长链接同样拒绝
-        let long = format!("https://example.com/{}", "a".repeat(MAX_LINK_LEN));
-        assert_eq!(openable_link(&long), None);
     }
 }

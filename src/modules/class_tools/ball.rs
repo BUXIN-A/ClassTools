@@ -340,12 +340,14 @@ pub fn expanded_position(collapsed_pos: Pos2, collapsed_size: Vec2, expanded_siz
     collapsed_pos + (collapsed_size - expanded_size) * 0.5
 }
 
-/// 默认位置：主屏工作区右侧居中，距右边缘 [`EDGE_MARGIN`]。
+/// 默认位置：主屏工作区右下角，距右/下边缘 [`EDGE_MARGIN`]。
+///
+/// 放在右下角可避开默认位于顶部居中的倒计时与右侧居中/左侧的一文、新闻小窗。
 pub fn default_position(work: Rect, size: f32) -> Pos2 {
     let size = size.clamp(BALL_SIZE_RANGE.0, BALL_SIZE_RANGE.1);
     let pos = pos2(
         work.right() - size - EDGE_MARGIN,
-        work.center().y - size * 0.5,
+        work.bottom() - size - EDGE_MARGIN,
     );
     clamp_ball_position(pos, Vec2::splat(size), work)
 }
@@ -1028,15 +1030,15 @@ mod tests {
     }
 
     #[test]
-    fn default_position_is_right_side_centered() {
+    fn default_position_is_bottom_right() {
         assert_pos(
             default_position(area(), 64.0),
-            pos2(1920.0 - 64.0 - 24.0, 540.0 - 32.0),
+            pos2(1920.0 - 64.0 - 24.0, 1080.0 - 64.0 - 24.0),
         );
-        // 直径变大后右边缘间距仍为 24
+        // 直径变大后右/下边缘间距仍为 24
         assert_pos(
             default_position(area(), 128.0),
-            pos2(1920.0 - 128.0 - 24.0, 540.0 - 64.0),
+            pos2(1920.0 - 128.0 - 24.0, 1080.0 - 128.0 - 24.0),
         );
     }
 

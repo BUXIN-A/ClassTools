@@ -440,6 +440,7 @@ pub fn default_modules() -> BTreeMap<String, Value> {
             "size_mode": "auto-height",
             "width": 380,
             "height": 480,
+            "radius": 12,
             "topmost": false,
             "selector": "normal",
             "selectors": {}
@@ -449,11 +450,17 @@ pub fn default_modules() -> BTreeMap<String, Value> {
         "news".to_string(),
         json!({
             "enabled": false,
-            "display_mode": "window",
-            "mini_anchor": "top-left",
-            "mini_offset_x": 16,
-            "mini_offset_y": 16,
-            "rotate_sec": 15
+            "anchor": "top-left",
+            "offset_x": 16,
+            "offset_y": 16,
+            "width": 320,
+            "height": 300,
+            "font_size": 12,
+            "background": "#14141E",
+            "text_color": "#EBEBF5",
+            "topmost": true,
+            "rotate_sec": 15,
+            "scroll_sec": 5
         }),
     );
     modules.insert(
@@ -475,6 +482,7 @@ pub fn default_modules() -> BTreeMap<String, Value> {
                 "mode": "manual",
                 "count": 1,
                 "keep_result": true,
+                "topmost": true,
                 "filters": {}
             },
             "blackboard": {

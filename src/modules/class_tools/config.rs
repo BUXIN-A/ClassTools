@@ -134,6 +134,8 @@ pub struct PickerConfig {
     pub count: i32,
     /// 关闭窗口后是否保留抽取结果（再次打开仍显示上次结果）。
     pub keep_result: bool,
+    /// 始终置顶：抽取窗口显示在其他窗口之上。
+    pub topmost: bool,
     /// 分类筛选：维度名 → 勾选值列表（空列表表示该维度不限制）。
     pub filters: BTreeMap<String, Vec<String>>,
 }
@@ -146,6 +148,7 @@ impl Default for PickerConfig {
             mode: "manual".to_string(),
             count: 1,
             keep_result: true,
+            topmost: true,
             filters: BTreeMap::new(),
         }
     }
@@ -234,6 +237,7 @@ mod tests {
         assert_eq!(config.picker.count, 1);
         assert_eq!(config.picker.mode, "manual");
         assert!(config.picker.keep_result, "默认保留抽取结果");
+        assert!(config.picker.topmost, "默认始终置顶");
         assert!(config.picker.filters.is_empty());
         assert_eq!(config.blackboard.background, "#20463A");
         assert_eq!(config.blackboard.pen_width, 4.0);
@@ -289,6 +293,7 @@ mod tests {
         assert_eq!(normalized.ball.y, Some(-100_000.0));
         assert_eq!(normalized.picker.mode, "manual");
         assert_eq!(normalized.picker.count, 1);
+        assert!(normalized.picker.topmost, "默认始终置顶");
         assert_eq!(normalized.blackboard.pen_width, 32.0);
         assert_eq!(normalized.blackboard.eraser_width, 8.0);
         assert_eq!(normalized.blackboard.palm_mode, "area");
@@ -303,7 +308,24 @@ mod tests {
         config.picker.mode = "auto".to_string();
         config.picker.count = 100;
         config.picker.keep_result = false;
+        config.picker.topmost = false;
         config.blackboard.palm_mode = "off".to_string();
         assert_eq!(config.normalized(), config);
+    }
+
+    #[test]
+    fn topmost_roundtrips_and_is_not_rewritten() {
+        // 布尔值在规范化中原样保留（false 不会被改回默认 true）
+        let value = json!({ "picker": { "topmost": false } });
+        let config: ClassToolsConfig = serde_json::from_value(value).expect("解析配置");
+        assert!(!config.picker.topmost);
+        assert!(!config.normalized().picker.topmost);
+
+        let default_value = crate::core::config::default_module("class_tools").expect("默认配置");
+        assert_eq!(default_value["picker"]["topmost"], json!(true));
+        assert_eq!(
+            serde_json::to_value(ClassToolsConfig::default()).expect("序列化")["picker"]["topmost"],
+            json!(true)
+        );
     }
 }

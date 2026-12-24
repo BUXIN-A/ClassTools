@@ -1,13 +1,15 @@
-//! 已抽取名单持久化（`temp\class_tools\state.json`）。
+//! 已抽取名单与抽取历史持久化（`temp\class_tools\state.json`）。
 //!
-//! 结构：`{ "drawn": { "<source-key>": [id, ...] } }`，
+//! 结构：`{ "drawn": { "<source-key>": [id, ...] }, "history": [...] }`，
 //! `source-key` 为配置中的 `source` 原文（相对文件名或外部绝对路径），
-//! 因此不同数据源各自独立，互不影响。
+//! 因此不同数据源各自独立，互不影响；`history` 为最近的抽取历史（最新在前，
+//! 最多 [`HISTORY_LIMIT`] 条），旧文件缺少该字段时视为空列表。
 //!
 //! 约定：
 //! - 文件损坏或读取失败时记录警告并回退为空记录，不影响抽取功能；
 //! - 写入采用“临时文件 + 原子替换”，Windows 下目标被占用时删除后重试一次；
-//! - 记录只保存 id，姓名与分类始终以数据源为准，改名后不会产生脏数据。
+//! - 记录只保存 id，姓名与分类始终以数据源为准，改名后不会产生脏数据；
+//! - 重置已抽取名单不会清空历史，只有“清空历史”才会。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -17,12 +19,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::paths::Paths;
 
-/// 已抽取名单。
+/// 抽取历史最多保留的条数。
+pub const HISTORY_LIMIT: usize = 50;
+
+/// 单次抽取的历史记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawRecord {
+    /// 抽取完成时间（本地时间 `YYYY-MM-DD HH:MM:SS`）。
+    pub time: String,
+    /// 数据源显示名（文件名）。
+    pub source: String,
+    /// 本次最终抽取的姓名（按抽取顺序）。
+    pub names: Vec<String>,
+}
+
+/// 已抽取名单与抽取历史。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PickerState {
     /// 数据源键 → 已抽取的学生 id。
     pub drawn: BTreeMap<String, Vec<i64>>,
+    /// 抽取历史（最新在前，最多 [`HISTORY_LIMIT`] 条）。
+    #[serde(default)]
+    pub history: Vec<DrawRecord>,
 }
 
 impl PickerState {
@@ -113,7 +132,7 @@ impl PickerState {
         }
     }
 
-    /// 清空某数据源的抽取记录（其他数据源保持不变）。
+    /// 清空某数据源的抽取记录（其他数据源保持不变，历史不受影响）。
     pub fn reset(&mut self, source: &str) {
         let key = source.trim();
         if key.is_empty() {
@@ -122,13 +141,25 @@ impl PickerState {
         self.drawn.remove(key);
     }
 
-    /// 规范化：去重 id、丢弃空键与空列表。
+    /// 追加一条抽取历史（最新在前），超出上限时裁剪最旧的记录。
+    pub fn add_history(&mut self, record: DrawRecord) {
+        self.history.insert(0, record);
+        self.history.truncate(HISTORY_LIMIT);
+    }
+
+    /// 清空抽取历史。
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// 规范化：去重 id、丢弃空键与空列表，历史裁剪到上限。
     fn normalize(&mut self) {
         self.drawn.retain(|key, ids| {
             let mut seen = BTreeSet::new();
             ids.retain(|id| seen.insert(*id));
             !key.trim().is_empty() && !ids.is_empty()
         });
+        self.history.truncate(HISTORY_LIMIT);
     }
 }
 
@@ -215,5 +246,104 @@ mod tests {
 
         state.add_drawn(" 名单.csv ", &[2, 2, 4]);
         assert_eq!(state.drawn_ids("名单.csv"), [2, 4], "键会去除首尾空白");
+    }
+
+    fn record(time: &str, source: &str, names: &[&str]) -> DrawRecord {
+        DrawRecord {
+            time: time.to_string(),
+            source: source.to_string(),
+            names: names.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn history_roundtrip_and_newest_first() {
+        let paths = temp_paths("history-roundtrip");
+        let mut state = PickerState::default();
+        state.add_drawn("名单.csv", &[1, 2]);
+        state.add_history(record("2026-12-25 10:00:00", "名单.csv", &["张三"]));
+        state.add_history(record("2026-12-25 10:05:00", "名单.csv", &["李四", "王五"]));
+        state.save(&paths).expect("保存记录");
+
+        let loaded = PickerState::load(&paths);
+        assert_eq!(loaded, state, "历史与已抽取名单应完整往返");
+        assert_eq!(loaded.history.len(), 2);
+        assert_eq!(loaded.history[0].time, "2026-12-25 10:05:00", "最新在前");
+        assert_eq!(loaded.history[0].names, vec!["李四", "王五"]);
+        assert_eq!(loaded.history[1].source, "名单.csv");
+        assert_eq!(loaded.drawn_ids("名单.csv"), [1, 2]);
+    }
+
+    #[test]
+    fn history_is_capped_at_limit() {
+        let mut state = PickerState::default();
+        for index in 0..(HISTORY_LIMIT + 10) {
+            state.add_history(record(
+                &format!("2026-12-25 10:{index:02}:00"),
+                "名单.csv",
+                &["张三"],
+            ));
+        }
+        assert_eq!(state.history.len(), HISTORY_LIMIT, "最多保留 50 条");
+        assert_eq!(
+            state.history[0].time,
+            format!("2026-12-25 10:{:02}:00", HISTORY_LIMIT + 9),
+            "保留最新的记录"
+        );
+        assert_eq!(
+            state.history[HISTORY_LIMIT - 1].time,
+            "2026-12-25 10:10:00",
+            "最旧的记录被裁剪"
+        );
+    }
+
+    #[test]
+    fn legacy_state_without_history_loads_as_empty_history() {
+        let paths = temp_paths("legacy");
+        let file = PickerState::file_path(&paths);
+        fs::create_dir_all(file.parent().expect("父目录")).expect("创建目录");
+        fs::write(&file, r#"{"drawn":{"名单.csv":[1,2]}}"#).expect("写入旧版记录");
+
+        let state = PickerState::load(&paths);
+        assert_eq!(state.drawn_ids("名单.csv"), [1, 2], "旧字段照常读取");
+        assert!(state.history.is_empty(), "缺少 history 字段视为空历史");
+    }
+
+    #[test]
+    fn invalid_history_entry_falls_back_to_empty_state() {
+        let paths = temp_paths("invalid-history");
+        let file = PickerState::file_path(&paths);
+        fs::create_dir_all(file.parent().expect("父目录")).expect("创建目录");
+        fs::write(
+            &file,
+            r#"{"drawn":{"名单.csv":[1]},"history":[{"time":1}]}"#,
+        )
+        .expect("写入损坏历史");
+
+        let state = PickerState::load(&paths);
+        assert!(state.history.is_empty(), "非法历史条目整体回退为空");
+        assert!(state.drawn.is_empty(), "回退为空记录");
+    }
+
+    #[test]
+    fn reset_keeps_history_and_clear_history_keeps_drawn() {
+        let paths = temp_paths("reset-keeps-history");
+        let mut state = PickerState::default();
+        state.add_drawn("名单.csv", &[1, 2]);
+        state.add_history(record("2026-12-25 10:00:00", "名单.csv", &["张三"]));
+
+        state.reset("名单.csv");
+        assert_eq!(state.drawn_count("名单.csv"), 0);
+        assert_eq!(state.history.len(), 1, "重置已抽取名单不清空历史");
+
+        state.add_drawn("名单.csv", &[3]);
+        state.clear_history();
+        assert!(state.history.is_empty());
+        assert_eq!(state.drawn_ids("名单.csv"), [3], "清空历史不影响已抽取名单");
+
+        state.save(&paths).expect("保存");
+        let loaded = PickerState::load(&paths);
+        assert!(loaded.history.is_empty());
+        assert_eq!(loaded.drawn_ids("名单.csv"), [3]);
     }
 }

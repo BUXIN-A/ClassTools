@@ -1,10 +1,14 @@
 //! 管理器窗口：左侧模块导航 + 右侧滚动内容。
 //!
-//! 页面包括总览（开机自启、日志、临时数据、清理策略、目录）、
+//! 页面包括总览（显示位置检查、开机自启、日志、临时数据、清理策略、目录）、
 //! 各模块配置页（由注册表自动生成）与关于页。
 //! 导航与页面状态保存在 [`ManagerState`]，不持久化。
+//! 页面内容全部沿用 [`crate::core::theme`] 的深色配色与 [`widgets`] 的自绘控件。
 
-use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Ui, Vec2,
+    pos2, vec2,
+};
 
 use crate::core::VERSION;
 use crate::core::autostart;
@@ -18,6 +22,7 @@ use crate::core::paths::Paths;
 use crate::core::theme;
 use crate::core::update::REPOSITORY_URL;
 use crate::ui::icons::{self, Icon};
+use crate::ui::layout_check;
 use crate::ui::widgets;
 
 /// 导航页面。
@@ -147,40 +152,41 @@ pub fn show(ctx: &egui::Context, mgr: &mut ManagerContext<'_>) {
         .show(ctx, |ui| nav(ui, &mut mgr.state.page, mgr.modules));
 
     let page = mgr.state.page;
-    egui::CentralPanel::default().show(ctx, |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut env = PageEnv {
-                    paths: mgr.paths,
-                    config: &mut *mgr.config,
-                    history: &mut *mgr.history,
-                    http: mgr.http,
-                    fonts: mgr.fonts,
-                    modules: &mut *mgr.modules,
-                    dirty: &mut *mgr.dirty,
-                    visible: mgr.visible,
-                };
-                match page {
-                    Page::Overview => overview_page(ui, mgr.state, &mut env),
-                    Page::Module(index) => module_page(ui, mgr.state, &mut env, index),
-                    Page::About => about_page(ui, mgr.state, &mut env),
-                }
-            });
-    });
+    egui::CentralPanel::default()
+        .frame(content_frame())
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut env = PageEnv {
+                        paths: mgr.paths,
+                        config: &mut *mgr.config,
+                        history: &mut *mgr.history,
+                        http: mgr.http,
+                        fonts: mgr.fonts,
+                        modules: &mut *mgr.modules,
+                        dirty: &mut *mgr.dirty,
+                        visible: mgr.visible,
+                    };
+                    match page {
+                        Page::Overview => overview_page(ui, mgr.state, &mut env),
+                        Page::Module(index) => module_page(ui, mgr.state, &mut env, index),
+                        Page::About => about_page(ui, mgr.state, &mut env),
+                    }
+                });
+        });
 }
 
-/// 左侧导航栏。
+/// 左侧导航栏：品牌区、分组标签与导航项。
 fn nav(ui: &mut Ui, page: &mut Page, modules: &[Box<dyn Module>]) {
-    ui.label(RichText::new("ClassTools").heading().color(theme::TEXT));
-    ui.label(
-        RichText::new(format!("版本 {VERSION}"))
-            .small()
-            .color(theme::TEXT_WEAK),
-    );
-    ui.add_space(12.0);
+    brand(ui);
+    ui.add_space(18.0);
 
+    nav_group_label(ui, "通用");
     nav_item(ui, Icon::Settings, "总览", Page::Overview, page);
+
+    ui.add_space(8.0);
+    nav_group_label(ui, "模块");
     for (index, module) in modules.iter().enumerate() {
         nav_item(
             ui,
@@ -190,7 +196,51 @@ fn nav(ui: &mut Ui, page: &mut Page, modules: &[Box<dyn Module>]) {
             page,
         );
     }
+
+    ui.add_space(8.0);
+    nav_group_label(ui, "其他");
     nav_item(ui, Icon::Link, "关于", Page::About, page);
+}
+
+/// 品牌区：应用名 + 版本徽标。
+fn brand(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("ClassTools")
+                .size(BRAND_SIZE)
+                .strong()
+                .color(theme::TEXT),
+        );
+        egui::Frame::NONE
+            .fill(theme::ACCENT.gamma_multiply(0.22))
+            .corner_radius(CornerRadius::same(BADGE_RADIUS))
+            .inner_margin(Margin::symmetric(BADGE_PADDING_X, BADGE_PADDING_Y))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("v{VERSION}"))
+                        .size(BADGE_TEXT_SIZE)
+                        .strong()
+                        .color(theme::LINK),
+                );
+            });
+    });
+}
+
+/// 导航分组标签：小字弱化并向右缩进，与导航图标左缘对齐。
+fn nav_group_label(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), GROUP_LABEL_HEIGHT),
+        Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        ui.painter().text(
+            pos2(rect.left() + NAV_GROUP_INDENT, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(GROUP_LABEL_SIZE),
+            theme::TEXT_WEAK,
+        );
+    }
 }
 
 /// 模块 id → 导航图标。
@@ -204,42 +254,71 @@ fn module_icon(id: &str) -> Icon {
     }
 }
 
-/// 单个导航项：图标 + 名称，选中时使用强调色填充。
+/// 单个导航项：图标 + 名称，选中时为强调色胶囊并带左侧指示条，悬停柔和渐显。
 fn nav_item(ui: &mut Ui, icon: Icon, text: &str, item: Page, current: &mut Page) {
     let selected = *current == item;
-    let color = if selected {
-        Color32::WHITE
-    } else {
-        theme::TEXT
-    };
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), NAV_ITEM_HEIGHT), Sense::click());
-    let fill = if selected {
-        theme::ACCENT
-    } else if response.hovered() {
-        theme::HOVER
-    } else {
-        theme::PANEL
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
 
-    let icon_rect = Rect::from_center_size(
-        pos2(rect.left() + NAV_ICON_INSET, rect.center().y),
-        Vec2::splat(NAV_ICON_SIZE),
+    // 悬停过渡：从 0 平滑到 1，离开时反向
+    let hover_t = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        response.hovered() && !selected,
+        NAV_HOVER_ANIMATION,
     );
-    icons::paint(painter, icon_rect, icon, color, 1.6);
-    painter.text(
-        pos2(icon_rect.right() + 9.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(14.0),
-        color,
-    );
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let pill = rect.shrink2(vec2(NAV_PILL_INSET_X, 0.0));
+        let pill_radius = CornerRadius::same(NAV_PILL_RADIUS);
+
+        if selected {
+            // 选中：强调色胶囊 + 左侧指示条
+            let indicator = Rect::from_center_size(
+                pos2(rect.left() + NAV_INDICATOR_WIDTH * 0.5, rect.center().y),
+                vec2(NAV_INDICATOR_WIDTH, NAV_INDICATOR_HEIGHT),
+            );
+            painter.rect_filled(indicator, CornerRadius::same(2), theme::ACCENT);
+            painter.rect_filled(pill, pill_radius, theme::ACCENT);
+        } else if hover_t > 0.0 {
+            painter.rect_filled(pill, pill_radius, fade(theme::HOVER, hover_t));
+        }
+
+        let icon_color = if selected {
+            Color32::WHITE
+        } else if response.hovered() {
+            theme::TEXT
+        } else {
+            theme::TEXT_WEAK
+        };
+        let text_color = if selected {
+            Color32::WHITE
+        } else {
+            theme::TEXT
+        };
+        let icon_rect = Rect::from_center_size(
+            pos2(pill.left() + NAV_ICON_INSET, rect.center().y),
+            Vec2::splat(NAV_ICON_SIZE),
+        );
+        icons::paint(painter, icon_rect, icon, icon_color, 1.6);
+        painter.text(
+            pos2(icon_rect.right() + NAV_TEXT_GAP, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(NAV_TEXT_SIZE),
+            text_color,
+        );
+    }
 
     if response.clicked() {
         *current = item;
     }
+}
+
+/// 按透明度系数淡化颜色（用于悬停过渡）。
+fn fade(color: Color32, factor: f32) -> Color32 {
+    let alpha = (f32::from(color.a()) * factor.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
 /// 行内小图标：与相邻文字同一行、垂直居中对齐。
@@ -248,7 +327,8 @@ fn inline_icon(ui: &mut Ui, icon: Icon, color: Color32) {
     icons::paint(ui.painter(), rect, icon, color, 1.5);
 }
 
-/// 总览页。
+/// 总览页：按“显示位置检查 / 启动 / 日志 / 临时数据 / 清理策略 / 目录”分节排列，
+/// 每节一个卡片，便于后续继续追加新的检查项。
 fn overview_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
     let PageEnv {
         paths,
@@ -262,13 +342,40 @@ fn overview_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
     let history: &History = history;
     let dirty: &mut bool = dirty;
 
-    ui.heading("总览");
-    ui.label(
-        RichText::new("启动、日志与临时数据的全局设置")
-            .small()
-            .color(theme::TEXT_WEAK),
-    );
-    ui.add_space(10.0);
+    widgets::page_header(ui, "总览", "启动、日志与临时数据的全局设置");
+    ui.add_space(HEADER_GAP);
+
+    // 显示位置检查：每次绘制按当前配置实时估算（纯计算，开销很小）
+    let work_area = layout_check::work_area_points(ui.pixels_per_point());
+    let slots = layout_check::enabled_slots(config, work_area);
+    let overlaps = layout_check::find_overlaps(&slots);
+    widgets::section(ui, "显示位置检查", |ui| {
+        if overlaps.is_empty() {
+            let names: Vec<&str> = slots.iter().map(|slot| slot.name).collect();
+            let text = if names.is_empty() {
+                "未发现桌面组件位置重叠（当前没有启用的桌面组件）".to_string()
+            } else {
+                format!("未发现桌面组件位置重叠（参与检查：{}）", names.join("、"))
+            };
+            ui.label(RichText::new(text).color(theme::TEXT_WEAK));
+        } else {
+            for (first, second) in &overlaps {
+                ui.label(
+                    RichText::new(format!(
+                        "「{first}」与「{second}」位置可能重叠，请在对应模块页调整锚点、偏移或拖动位置"
+                    ))
+                    .color(ui.visuals().warn_fg_color),
+                );
+            }
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("按当前锚点、偏移与窗口尺寸估算")
+                .small()
+                .color(theme::TEXT_WEAK),
+        );
+    });
+    ui.add_space(CARD_GAP);
 
     // 开机自启：进入页面时读取注册表真实状态
     if !state.autostart_loaded {
@@ -293,7 +400,7 @@ fn overview_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(CARD_GAP);
     widgets::section(ui, "日志", |ui| {
         let mut enabled = config.log.enabled;
         if widgets::toggle_row(ui, "启用日志", "关闭后不再创建与写入日志文件", &mut enabled)
@@ -340,7 +447,7 @@ fn overview_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(CARD_GAP);
     widgets::section(ui, "临时数据", |ui| {
         for (kind, name) in HISTORY_KINDS {
             let count = history.seen_count(kind);
@@ -350,18 +457,19 @@ fn overview_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
             });
         }
 
-        ui.add_space(6.0);
-        if ui.button("立即清理").clicked() {
+        ui.add_space(8.0);
+        if widgets::secondary_button(ui, "立即清理") {
             let notice = clear_history(history);
             log::info!("{notice}");
             state.set_notice(notice);
         }
         if let Some(notice) = &state.notice {
+            ui.add_space(2.0);
             ui.label(RichText::new(notice).small().color(theme::TEXT_WEAK));
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(CARD_GAP);
     widgets::section(ui, "清理策略", |ui| {
         let mut mode_index = usize::from(config.temp.cleanup_mode == "size");
         let mut mode_changed = false;
@@ -460,20 +568,20 @@ fn overview_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(CARD_GAP);
     widgets::section(ui, "目录", |ui| {
         ui.horizontal(|ui| {
-            if ui.button("打开 data 目录").clicked() {
+            if widgets::secondary_button(ui, "打开 data 目录") {
                 open_dir(&paths.data_dir());
             }
-            if ui.button("打开 temp 目录").clicked() {
+            if widgets::secondary_button(ui, "打开 temp 目录") {
                 open_dir(&paths.temp_dir());
             }
-            if ui.button("打开 log 目录").clicked() {
+            if widgets::secondary_button(ui, "打开 log 目录") {
                 open_dir(&paths.log_dir());
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             inline_icon(ui, Icon::Folder, theme::TEXT_WEAK);
             ui.label(
@@ -507,7 +615,7 @@ fn module_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>, ind
     let modules: &mut [Box<dyn Module>] = modules;
 
     let Some(module) = modules.get_mut(index) else {
-        ui.label("模块不存在");
+        widgets::page_header(ui, "模块不存在", "该模块未注册或已被移除");
         return;
     };
     let module_id = module.id();
@@ -515,14 +623,9 @@ fn module_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>, ind
     // 标题 + 描述在左，启用开关在右
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.heading(module.name());
-            ui.label(
-                RichText::new(module.description())
-                    .small()
-                    .color(theme::TEXT_WEAK),
-            );
+            widgets::page_header(ui, module.name(), module.description());
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut enabled = module_enabled(config, module_id);
             if widgets::switch(ui, &mut enabled) {
                 state.pending_toggle = Some((index, enabled));
@@ -530,11 +633,11 @@ fn module_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>, ind
             ui.label(RichText::new("启用").color(theme::TEXT));
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(HEADER_GAP);
 
     if module.has_window() {
         ui.horizontal(|ui| {
-            if ui.button("打开窗口").clicked() {
+            if widgets::secondary_button(ui, "打开窗口") {
                 let mut module_ctx = ModuleCtx {
                     paths,
                     history: &mut *history,
@@ -554,7 +657,7 @@ fn module_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>, ind
                     .color(theme::TEXT_WEAK),
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(CARD_GAP);
     }
 
     widgets::section(ui, "模块设置", |ui| {
@@ -579,13 +682,8 @@ fn about_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
     let config: &mut AppConfig = config;
     let dirty: &mut bool = dirty;
 
-    ui.heading("关于");
-    ui.label(
-        RichText::new("倒计时、一言、一文、网络小新闻与班级工具")
-            .small()
-            .color(theme::TEXT_WEAK),
-    );
-    ui.add_space(10.0);
+    widgets::page_header(ui, "关于", "倒计时、一言、一文、网络小新闻与班级工具");
+    ui.add_space(HEADER_GAP);
 
     widgets::section(ui, "程序信息", |ui| {
         widgets::labeled_row(ui, "名称", "", |ui| {
@@ -603,7 +701,7 @@ fn about_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(CARD_GAP);
     widgets::section(ui, "更新", |ui| {
         let mut enabled = config.update.mirror_enabled;
         if widgets::toggle_row(ui, "使用镜像线路", "下载更新时优先走镜像前缀", &mut enabled)
@@ -618,7 +716,8 @@ fn about_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
             widgets::labeled_row(ui, "镜像前缀", "留空则始终直连 GitHub", |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut prefix)
-                        .desired_width(260.0)
+                        .desired_width(MIRROR_FIELD_WIDTH)
+                        .margin(Margin::symmetric(FIELD_PADDING_X, FIELD_PADDING_Y))
                         .hint_text("https://gh-proxy.com/"),
                 )
                 .changed()
@@ -628,11 +727,9 @@ fn about_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
             *dirty = true;
         }
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let button = egui::Button::new(RichText::new("检查更新").color(Color32::WHITE))
-                .fill(theme::ACCENT);
-            if ui.add(button).clicked() {
+            if widgets::primary_button(ui, "检查更新") {
                 state.request_update();
             }
             ui.label(
@@ -642,22 +739,21 @@ fn about_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
             );
         });
         if let Some(notice) = &state.notice {
+            ui.add_space(2.0);
             ui.label(RichText::new(notice).small().color(theme::TEXT_WEAK));
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(CARD_GAP);
     widgets::section(ui, "退出", |ui| {
         ui.label(
             RichText::new("关闭窗口只会把管理器最小化到托盘，程序仍在后台运行；需要彻底退出请使用下面的按钮或托盘菜单「退出」。")
                 .small()
                 .color(theme::TEXT_WEAK),
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let quit = egui::Button::new(RichText::new("退出程序").color(Color32::WHITE))
-                .fill(theme::DANGER);
-            if ui.add(quit).clicked() {
+            if widgets::danger_button(ui, "退出程序") {
                 log::info!("关于页请求退出程序");
                 state.request_exit();
             }
@@ -674,7 +770,14 @@ fn about_page(ui: &mut Ui, state: &mut ManagerState, env: &mut PageEnv<'_>) {
 fn nav_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(theme::BACKGROUND)
-        .inner_margin(egui::Margin::symmetric(10, 14))
+        .inner_margin(Margin::symmetric(NAV_PADDING_X, NAV_PADDING_Y))
+}
+
+/// 右侧内容区背景与内边距。
+fn content_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme::BACKGROUND)
+        .inner_margin(Margin::symmetric(CONTENT_PADDING_X, CONTENT_PADDING_Y))
 }
 
 /// 清理全部临时记录，返回结果提示。
@@ -728,13 +831,61 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 /// 导航栏宽度。
-const NAV_WIDTH: f32 = 190.0;
+const NAV_WIDTH: f32 = 200.0;
+/// 导航栏水平内边距。
+const NAV_PADDING_X: i8 = 12;
+/// 导航栏垂直内边距。
+const NAV_PADDING_Y: i8 = 16;
 /// 导航项高度。
-const NAV_ITEM_HEIGHT: f32 = 30.0;
-/// 导航图标中心与导航行左边缘的距离。
+const NAV_ITEM_HEIGHT: f32 = 36.0;
+/// 导航项胶囊左右缩进（左侧留出指示条位置）。
+const NAV_PILL_INSET_X: f32 = 8.0;
+/// 导航项胶囊圆角。
+const NAV_PILL_RADIUS: u8 = 9;
+/// 选中项左侧指示条宽度。
+const NAV_INDICATOR_WIDTH: f32 = 3.0;
+/// 选中项左侧指示条高度。
+const NAV_INDICATOR_HEIGHT: f32 = 18.0;
+/// 导航图标中心与胶囊左边缘的距离。
 const NAV_ICON_INSET: f32 = 18.0;
 /// 导航图标边长。
 const NAV_ICON_SIZE: f32 = 16.0;
+/// 导航图标与文字之间的间距。
+const NAV_TEXT_GAP: f32 = 10.0;
+/// 导航项文字字号。
+const NAV_TEXT_SIZE: f32 = 14.0;
+/// 导航项悬停过渡时长（秒）。
+const NAV_HOVER_ANIMATION: f32 = 0.12;
+/// 分组标签缩进（与导航图标左缘对齐）。
+const NAV_GROUP_INDENT: f32 = 18.0;
+/// 分组标签高度。
+const GROUP_LABEL_HEIGHT: f32 = 22.0;
+/// 分组标签字号。
+const GROUP_LABEL_SIZE: f32 = 11.0;
+/// 品牌区应用名字号。
+const BRAND_SIZE: f32 = 18.0;
+/// 版本徽标圆角。
+const BADGE_RADIUS: u8 = 6;
+/// 版本徽标水平内边距。
+const BADGE_PADDING_X: i8 = 6;
+/// 版本徽标垂直内边距。
+const BADGE_PADDING_Y: i8 = 2;
+/// 版本徽标字号。
+const BADGE_TEXT_SIZE: f32 = 10.0;
+/// 右侧内容区水平内边距。
+const CONTENT_PADDING_X: i8 = 24;
+/// 右侧内容区垂直内边距。
+const CONTENT_PADDING_Y: i8 = 20;
+/// 页面标题区与正文之间的间距。
+const HEADER_GAP: f32 = 14.0;
+/// 卡片之间的间距。
+const CARD_GAP: f32 = 12.0;
+/// 镜像前缀输入框宽度。
+const MIRROR_FIELD_WIDTH: f32 = 260.0;
+/// 文本输入框水平内边距。
+const FIELD_PADDING_X: i8 = 8;
+/// 文本输入框垂直内边距。
+const FIELD_PADDING_Y: i8 = 5;
 /// 行内小图标边长（目录、仓库等信息行）。
 const INLINE_ICON_SIZE: f32 = 14.0;
 /// 导航栏 id。

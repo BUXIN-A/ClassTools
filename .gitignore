@@ -1,18 +1,25 @@
-build/
-build-release/
-dist/
-
-.trae/
-.promotion/
-.screenshots/
-
-# Rust 构建产物
-/target
+# 构建产物
+/target/
+/build/
+/build-release/
+/dist/
 *.pdb
 
-# 运行期数据
+# 运行期数据（便携模式在程序目录生成）
 /data/
 /temp/
 /log/
+/config.json
 /config.v2.backup.json
 /config.invalid.json
+*.old
+*.tmp
+*.bak
+*.log
+
+# IDE 与本地工具
+.idea/
+.vscode/
+.trae/
+.promotion/
+.screenshots/

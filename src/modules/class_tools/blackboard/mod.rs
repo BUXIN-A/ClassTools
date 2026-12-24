@@ -74,8 +74,10 @@ const NEW_PAGE_BUTTON_SIZE: [f32; 2] = [82.0, 32.0];
 const PAGE_LABEL_WIDTH: f32 = 64.0;
 /// 翻页控件间距。
 const PAGE_GAP: f32 = 6.0;
-/// 笔迹配置浮层尺寸。
-const PEN_POPUP_SIZE: [f32; 2] = [268.0, 160.0];
+/// 笔迹配置浮层尺寸（含顶部示例笔迹预览区）。
+const PEN_POPUP_SIZE: [f32; 2] = [268.0, 194.0];
+/// 笔迹配置浮层内示例笔迹预览区高度。
+const PEN_PREVIEW_HEIGHT: f32 = 28.0;
 /// 橡皮配置浮层尺寸（粗细滑块 + “清空当前页”按钮 + 状态行）。
 const ERASER_POPUP_SIZE: [f32; 2] = [268.0, 148.0];
 /// 浮层内按钮高度。
@@ -362,12 +364,17 @@ impl BlackboardTool {
         );
         self.paint_page(&painter);
         self.paint_selection(&painter);
-        if let Some(position) = hover {
-            painter.circle_stroke(
-                position,
-                eraser_radius(cfg),
-                Stroke::new(1.5_f32, Color32::from_white_alpha(150)),
-            );
+        if let Some((position, kind)) = hover {
+            match kind {
+                PreviewKind::Pen => paint_pen_cursor(&painter, position, cfg),
+                PreviewKind::Eraser => {
+                    painter.circle_stroke(
+                        position,
+                        eraser_radius(cfg),
+                        Stroke::new(1.5_f32, Color32::from_white_alpha(150)),
+                    );
+                }
+            }
         }
 
         // 3. 工具条 / 翻页 / 退出，4. 配置浮层，5. 右上角笔记操作
@@ -377,14 +384,14 @@ impl BlackboardTool {
         changed
     }
 
-    /// 处理画布输入，返回橡皮光标位置（仅橡皮模式且指针在画布上）。
+    /// 处理画布输入，返回光标预览位置与类型（仅笔迹 / 橡皮模式且指针在画布上）。
     fn handle_canvas(
         &mut self,
         ctx: &Context,
         rect: Rect,
         footer: Rect,
         cfg: &BlackboardConfig,
-    ) -> Option<Pos2> {
+    ) -> Option<(Pos2, PreviewKind)> {
         let pan = self.board.pan();
         let popup = self.popup_rect(rect, footer);
         let action = action_rect(rect);
@@ -435,10 +442,11 @@ impl BlackboardTool {
             ctx.request_repaint();
         }
 
-        if self.mode == Mode::Eraser {
-            pointer.filter(|position| rect.contains(*position) && !blocked(*position))
-        } else {
-            None
+        let hover = pointer.filter(|position| rect.contains(*position) && !blocked(*position));
+        match self.mode {
+            Mode::Pen => hover.map(|position| (position, PreviewKind::Pen)),
+            Mode::Eraser => hover.map(|position| (position, PreviewKind::Eraser)),
+            Mode::Select | Mode::Pan => None,
         }
     }
 
@@ -802,6 +810,9 @@ impl BlackboardTool {
                 ui.add_space(6.0);
 
                 if pen_mode {
+                    paint_pen_preview(ui, inner.width(), cfg);
+                    ui.add_space(6.0);
+
                     let current = widgets::parse_color(&cfg.pen_color);
                     ui.horizontal(|ui| {
                         for color in PRESET_COLORS {
@@ -1144,6 +1155,15 @@ impl Mode {
     }
 }
 
+/// 画布上的光标预览类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewKind {
+    /// 笔迹：按当前笔径绘制圆形线框。
+    Pen,
+    /// 橡皮：按当前橡皮半径绘制圆形线框。
+    Eraser,
+}
+
 /// 进行中的拖动（画板坐标；漫游使用屏幕坐标）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
@@ -1307,6 +1327,68 @@ fn eraser_radius(cfg: &BlackboardConfig) -> f32 {
     cfg.eraser_width
         .clamp(ERASER_WIDTH_RANGE.0, ERASER_WIDTH_RANGE.1)
         * 0.5
+}
+
+/// 笔迹悬停光圈半径（笔迹宽度的一半，最小 1.5 像素）。
+fn pen_cursor_radius(cfg: &BlackboardConfig) -> f32 {
+    (cfg.pen_width.clamp(PEN_WIDTH_RANGE.0, PEN_WIDTH_RANGE.1) * 0.5).max(1.5)
+}
+
+/// 笔迹悬停光圈颜色：优先使用当前笔色并乘约 0.85 的透明度；
+/// 与背景亮度过于接近时改用反差更大的白色或黑色，保证光标在任意配色下可见。
+fn pen_cursor_color(cfg: &BlackboardConfig) -> Color32 {
+    let pen = widgets::parse_color(&cfg.pen_color);
+    let background = widgets::parse_color(&cfg.background);
+    let luma = |color: Color32| {
+        (0.2126 * f32::from(color.r())
+            + 0.7152 * f32::from(color.g())
+            + 0.0722 * f32::from(color.b()))
+            / 255.0
+    };
+    if (luma(pen) - luma(background)).abs() < 0.25 {
+        if luma(background) < 0.5 {
+            Color32::from_white_alpha(217)
+        } else {
+            Color32::from_black_alpha(217)
+        }
+    } else {
+        pen.gamma_multiply(0.85)
+    }
+}
+
+/// 绘制笔迹模式的悬停预览：当前笔径的圆形线框 + 圆心 2 像素小点。
+fn paint_pen_cursor(painter: &egui::Painter, position: Pos2, cfg: &BlackboardConfig) {
+    let color = pen_cursor_color(cfg);
+    let radius = pen_cursor_radius(cfg);
+    painter.circle_stroke(position, radius, Stroke::new(1.5_f32, color));
+    painter.circle_filled(position, 1.0, color);
+}
+
+/// 在笔迹配置浮层内绘制当前颜色与粗细的示例笔迹。
+fn paint_pen_preview(ui: &mut Ui, width: f32, cfg: &BlackboardConfig) {
+    let (area, _) = ui.allocate_exact_size(vec2(width, PEN_PREVIEW_HEIGHT), Sense::hover());
+    let painter = ui.painter();
+    let corner = CornerRadius::same(6);
+    painter.rect_filled(area, corner, Color32::from_black_alpha(45));
+    painter.rect_stroke(
+        area,
+        corner,
+        Stroke::new(1.0_f32, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    // 按实际粗细绘制；预览区高度有限，超过可用高度的极粗笔迹夹紧到预览区内
+    let width = cfg.pen_width.clamp(PEN_WIDTH_RANGE.0, PEN_WIDTH_RANGE.1);
+    let stroke_width = width.clamp(1.0, PEN_PREVIEW_HEIGHT - 2.0);
+    let color = widgets::parse_color(&cfg.pen_color);
+    let inset = stroke_width * 0.5 + 4.0;
+    let y = area.center().y;
+    paint_stroke(
+        painter,
+        &[pos2(area.left() + inset, y), pos2(area.right() - inset, y)],
+        Vec2::ZERO,
+        stroke_width,
+        color,
+    );
 }
 
 /// 绘制一条笔迹：线段 + 端点圆，形成圆头效果。
@@ -2214,5 +2296,121 @@ mod tests {
         assert_eq!(footer.height(), FOOTER_HEIGHT);
         // 工具按钮与翻页控件都在工具条内
         assert!(footer.center().y > footer.top() && footer.center().y < footer.bottom());
+    }
+
+    #[test]
+    fn pen_hover_reports_preview_only_on_unblocked_canvas() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let footer = footer_rect(rect);
+        let cfg = BlackboardConfig::default();
+        let mut tool = BlackboardTool::new();
+        tool.open();
+        let ctx = Context::default();
+
+        let hover = |tool: &mut BlackboardTool, position: Pos2| {
+            let mut result = None;
+            let _ = ctx.run(
+                raw_input(vec![egui::Event::PointerMoved(position)]),
+                |ctx| {
+                    result = tool.handle_canvas(ctx, rect, footer, &cfg);
+                },
+            );
+            result
+        };
+
+        let point = pos2(400.0, 300.0);
+        assert_eq!(
+            hover(&mut tool, point),
+            Some((point, PreviewKind::Pen)),
+            "笔迹模式在画布上应返回圆形线框预览位置"
+        );
+        assert_eq!(
+            hover(&mut tool, footer.center()),
+            None,
+            "工具条上不显示预览"
+        );
+        assert_eq!(hover(&mut tool, action_rect(rect).center()), None);
+        assert_eq!(
+            hover(&mut tool, pos2(rect.right() + 5.0, 300.0)),
+            None,
+            "窗口外不显示预览"
+        );
+
+        // 浮层展开时浮层区域阻挡预览
+        tool.pen_popup = true;
+        let popup = tool.popup_rect(rect, footer).expect("笔迹浮层应展开");
+        assert_eq!(hover(&mut tool, popup.center()), None);
+        tool.pen_popup = false;
+
+        // 导入确认面板同样阻挡预览
+        tool.pending_import = Some(PathBuf::from("note.json"));
+        let confirm = confirm_panel_rect(rect);
+        assert_eq!(hover(&mut tool, confirm.center()), None);
+        tool.pending_import = None;
+
+        // 橡皮保持原有圆环预览
+        tool.set_mode(Mode::Eraser);
+        assert_eq!(hover(&mut tool, point), Some((point, PreviewKind::Eraser)));
+
+        // 选择 / 漫游不显示预览
+        tool.set_mode(Mode::Select);
+        assert_eq!(hover(&mut tool, point), None);
+        tool.set_mode(Mode::Pan);
+        assert_eq!(hover(&mut tool, point), None);
+    }
+
+    #[test]
+    fn pen_popup_preview_renders_without_panic() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let footer = footer_rect(rect);
+        let mut tool = BlackboardTool::new();
+        tool.open();
+        tool.pen_popup = true;
+        let ctx = Context::default();
+
+        // 覆盖最细、默认与最粗（超过预览区可用高度，需夹紧）三种笔径
+        for width in [PEN_WIDTH_RANGE.0, 8.0, PEN_WIDTH_RANGE.1] {
+            let mut cfg = BlackboardConfig {
+                pen_width: width,
+                pen_color: "#FFE06B".to_string(),
+                ..Default::default()
+            };
+            let mut changed = true;
+            let _ = ctx.run(raw_input(Vec::new()), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                        changed = tool.paint_popup(ui, rect, footer, &mut cfg);
+                    });
+                });
+            });
+            assert!(!changed, "仅绘制示例笔迹预览不应改动配置");
+            assert!(tool.pen_popup, "绘制浮层不应改变展开状态");
+        }
+    }
+
+    #[test]
+    fn popups_stay_inside_window_and_above_footer() {
+        for size in [
+            vec2(800.0, 600.0),
+            vec2(1280.0, 720.0),
+            vec2(2560.0, 1440.0),
+        ] {
+            let rect = Rect::from_min_size(Pos2::ZERO, size);
+            let footer = footer_rect(rect);
+            let mut tool = BlackboardTool::new();
+            tool.open();
+
+            tool.pen_popup = true;
+            let pen = tool.popup_rect(rect, footer).expect("笔迹浮层应展开");
+            assert_eq!(pen.size(), vec2(PEN_POPUP_SIZE[0], PEN_POPUP_SIZE[1]));
+            assert!(!pen.intersects(footer), "笔迹浮层不应压住工具条");
+            assert!(rect.contains_rect(pen), "笔迹浮层不应超出窗口");
+
+            tool.pen_popup = false;
+            tool.eraser_popup = true;
+            let eraser = tool.popup_rect(rect, footer).expect("橡皮浮层应展开");
+            assert!(!eraser.intersects(footer), "橡皮浮层不应压住工具条");
+            assert!(rect.contains_rect(eraser), "橡皮浮层不应超出窗口");
+        }
     }
 }

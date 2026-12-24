@@ -1,7 +1,8 @@
 //! 倒计时浮窗：透明无边框、九宫格锚点定位、拖动反算偏移与尺寸自适应。
 //!
 //! 绘制约定：
-//! - 视口完全透明，仅填充以配置背景色绘制的圆角矩形，因此窗口外部不遮挡桌面；
+//! - 视口完全透明，仅填充以配置背景色绘制的矩形；圆角由原生窗口区域
+//!   （`core::window::apply_rounded_region`）裁剪，圆角外直接透出桌面，避免黑底；
 //! - 文本按逻辑像素排版（egui 的 points 已含系统缩放），100% 与 150% DPI 下尺寸一致；
 //! - 位置统一按“锚点 + 偏移”计算，单位为 points；工作区由 `core::window` 提供物理像素，
 //!   这里按 `pixels_per_point` 换算后使用，避免高 DPI 下偏出屏幕。
@@ -11,7 +12,9 @@ use egui::{
     ViewportCommand, pos2, vec2,
 };
 
-use crate::core::window::{anchor_pos, clamp_to_work_area, primary_work_area};
+use crate::core::window::{
+    anchor_pos, apply_rounded_region, clamp_to_work_area, primary_work_area,
+};
 use crate::ui::floating::{self, FloatingWindow};
 use crate::ui::widgets;
 
@@ -118,9 +121,12 @@ impl CountdownWindow {
         let rect = ui.max_rect();
         let painter = ui.painter();
         let radius = corner_radius(cfg, rect.height());
+        // 圆角由原生窗口区域裁剪（见 `core::window::apply_rounded_region`），
+        // 背景填满整个矩形，避免 egui 抗锯齿边缘在黑底上留下暗边。
+        apply_rounded_region(ctx, WINDOW_TITLE, f32::from(radius));
         painter.rect_filled(
             rect,
-            CornerRadius::same(radius),
+            CornerRadius::ZERO,
             widgets::parse_color(&cfg.background),
         );
 

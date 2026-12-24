@@ -378,6 +378,14 @@ impl Module for ArticleModule {
                 changed = true;
             }
 
+            let mut radius = cfg.radius;
+            if widgets::labeled_row(ui, "圆角", "0 为直角，范围 0-60 px", |ui| {
+                widgets::number_field(ui, "article_radius", &mut radius, 0, 60, 1)
+            }) {
+                cfg.radius = radius;
+                changed = true;
+            }
+
             changed |= widgets::toggle_row(ui, "始终置顶", "窗口压过其他应用", &mut cfg.topmost);
         });
 

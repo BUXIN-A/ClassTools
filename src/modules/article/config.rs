@@ -59,6 +59,8 @@ pub struct ArticleConfig {
     pub width: i32,
     /// 窗口高度（逻辑像素，仅自定义模式使用）。
     pub height: i32,
+    /// 窗口圆角半径（逻辑像素，0 为直角，范围 0-60）。
+    pub radius: i32,
     /// 是否始终置顶。
     pub topmost: bool,
     /// 当前选择器 id（`normal` / `week`）。
@@ -81,6 +83,7 @@ impl Default for ArticleConfig {
             size_mode: "auto-height".to_string(),
             width: 380,
             height: 480,
+            radius: 12,
             topmost: false,
             selector: "normal".to_string(),
             selectors: BTreeMap::new(),
@@ -101,6 +104,7 @@ impl ArticleConfig {
         config.font_size = config.font_size.clamp(8, 96);
         config.width = config.width.clamp(180, 4000);
         config.height = config.height.clamp(120, 4000);
+        config.radius = config.radius.clamp(0, 60);
         config.offset_x = config.offset_x.clamp(-100_000, 100_000);
         config.offset_y = config.offset_y.clamp(-100_000, 100_000);
         config
@@ -141,6 +145,7 @@ mod tests {
         assert_eq!(config.font_size, 18);
         assert_eq!(config.anchor, "center-right");
         assert_eq!(config.size_mode, "auto-height");
+        assert_eq!(config.radius, 12);
         assert_eq!(config.selector, "normal");
         assert!(config.selectors.is_empty());
     }
@@ -154,6 +159,7 @@ mod tests {
             font_size: 400,
             width: 10,
             height: 9000,
+            radius: 999,
             ..ArticleConfig::default()
         };
         let normalized = config.normalized();
@@ -163,6 +169,39 @@ mod tests {
         assert_eq!(normalized.font_size, 96);
         assert_eq!(normalized.width, 180);
         assert_eq!(normalized.height, 4000);
+        assert_eq!(normalized.radius, 60);
+    }
+
+    #[test]
+    fn radius_defaults_and_clamps() {
+        assert_eq!(ArticleConfig::default().radius, 12);
+        let negative = ArticleConfig {
+            radius: -5,
+            ..ArticleConfig::default()
+        };
+        assert_eq!(negative.normalized().radius, 0, "负值夹到 0（直角）");
+        let huge = ArticleConfig {
+            radius: 61,
+            ..ArticleConfig::default()
+        };
+        assert_eq!(huge.normalized().radius, 60);
+        let zero = ArticleConfig {
+            radius: 0,
+            ..ArticleConfig::default()
+        };
+        assert_eq!(zero.normalized(), zero, "0 为合法值（直角）");
+    }
+
+    #[test]
+    fn radius_roundtrips_through_json() {
+        let config = ArticleConfig {
+            radius: 24,
+            ..ArticleConfig::default()
+        };
+        let value = serde_json::to_value(&config).expect("序列化");
+        assert_eq!(value["radius"], json!(24));
+        let parsed: ArticleConfig = serde_json::from_value(value).expect("反序列化");
+        assert_eq!(parsed, config);
     }
 
     #[test]

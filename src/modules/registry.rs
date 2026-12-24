@@ -30,6 +30,12 @@ mod tests {
         let ids: Vec<&str> = modules.iter().map(|module| module.id()).collect();
         assert_eq!(ids, ["countdown", "article", "news", "class_tools"]);
         assert!(modules.iter().all(|module| !module.name().is_empty()));
-        assert!(modules.iter().any(|module| module.has_window()));
+        assert!(
+            modules
+                .iter()
+                .all(|module| !module.description().is_empty())
+        );
+        // 所有桌面组件（倒计时、一文、新闻、班级工具）均为常驻/悬浮窗口，由模块自身管理生命周期
+        assert!(modules.iter().all(|module| !module.has_window()));
     }
 }

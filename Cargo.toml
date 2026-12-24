@@ -1,6 +1,6 @@
 [package]
 name = "classtools"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 rust-version = "1.85"
 description = "ClassTools - 倒计时、一言、一文与班级工具"

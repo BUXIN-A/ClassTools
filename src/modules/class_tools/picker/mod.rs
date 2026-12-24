@@ -1,16 +1,17 @@
-//! 班级抽取工具：数据源选择、分类筛选、滚动抽取与非重复记录。
+//! 班级抽取工具：数据源选择、分类筛选、滚动抽取、抽取历史与非重复记录。
 //!
 //! 窗口为自绘深色圆角面板（固定 560×660、无系统边框、显示任务栏按钮），
-//! 标题栏提供拖动（`StartDrag`）、最小化与关闭；系统关闭请求同样只隐藏窗口。
+//! 标题栏只保留关闭按钮并可拖动（`StartDrag`）；系统关闭请求同样只隐藏窗口。
+//! 窗口是否始终置顶由配置 `topmost` 决定。
 //!
 //! 布局自上而下：数据源行 → 选项行（含“保留抽取结果”） → 分类选择 → 结果框 → 底部操作与状态行。
 //! 抽取时结果框按“单次抽取人数”显示滚动姓名（每 70ms 刷新一次，允许重复）；
-//! 手动停止或 3 秒到达后显示最终结果（单次不重复），并把 id 写入
-//! `temp\class_tools\state.json`，非重复模式下据此排除已抽取学生。
+//! 手动停止或 3 秒到达后显示最终结果（单次不重复），追加一条抽取历史，
+//! 并把 id 写入 `temp\class_tools\state.json`，非重复模式下据此排除已抽取学生。
 //!
 //! 抽取结果是否跨窗口保留由配置 `keep_result` 决定：为真时关闭窗口不清空结果框，
 //! 再次打开仍显示上次结果；为假时关闭即清空。已抽取名单始终按数据源持久化，
-//! 只有“重置”才清空。
+//! 只有“重置”才清空；抽取历史最多保留最近 50 条，重置不清空历史。
 //!
 //! 对外接口（`new` / `is_open` / `open` / `close` / `ui` / `settings_ui`）保持不变：
 //! [`PickerTool::ui`] 每帧绘制窗口并返回配置是否变化，由班级工具模块统一保存配置。
@@ -23,20 +24,22 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use egui::{
-    Align, Color32, Context, CornerRadius, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
-    UiBuilder, ViewportCommand, pos2, vec2,
+    Align, Color32, Context, CornerRadius, Layout, PopupCloseBehavior, Rect, RichText, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 
 use crate::core::paths::Paths;
 use crate::core::theme;
 use crate::ui::floating::{self, FloatingWindow};
+use crate::ui::icons::{self, Icon};
 use crate::ui::widgets;
 
 use super::config::{PICKER_COUNT_RANGE, PICKER_MODES, PickerConfig};
 use data::{Student, StudentData};
 use draw::Rng;
-use state::PickerState;
+use state::{DrawRecord, PickerState};
 
 /// 视口唯一标识。
 const VIEWPORT_ID: &str = "class_tools.picker";
@@ -52,14 +55,24 @@ const PANEL_RADIUS: u8 = 12;
 const PADDING: f32 = 16.0;
 /// 标题栏高度。
 const HEADER_HEIGHT: f32 = 44.0;
-/// 标题栏右侧按钮占用宽度（该区域不参与拖动）。
-const BUTTONS_WIDTH: f32 = 72.0;
-/// 标题栏按钮尺寸。
-const TITLE_BUTTON_SIZE: [f32; 2] = [28.0, 24.0];
+/// 标题栏关闭按钮尺寸（宽 × 高）。
+const CLOSE_BUTTON_SIZE: [f32; 2] = [38.0, 28.0];
+/// 标题栏关闭按钮圆角。
+const CLOSE_BUTTON_RADIUS: u8 = 8;
+/// 关闭按钮 X 图标尺寸。
+const CLOSE_ICON_SIZE: f32 = 14.0;
+/// 标题栏右侧按钮占用宽度（该区域不参与拖动，恰好覆盖关闭按钮）。
+const BUTTONS_WIDTH: f32 = CLOSE_BUTTON_SIZE[0] + PADDING;
 /// 分类选择区高度（超出后内部滚动）。
 const FILTER_AREA_HEIGHT: f32 = 150.0;
 /// 底部按钮与状态行预留高度。
 const FOOTER_HEIGHT: f32 = 104.0;
+/// 抽取历史弹窗宽度。
+const HISTORY_POPUP_WIDTH: f32 = 380.0;
+/// 抽取历史单行高度。
+const HISTORY_ROW_HEIGHT: f32 = 24.0;
+/// 抽取历史弹窗固定显示的行数。
+const HISTORY_VISIBLE_ROWS: usize = 5;
 /// 滚动姓名刷新间隔（60–80ms）。
 const SCROLL_INTERVAL: Duration = Duration::from_millis(70);
 /// 自动抽取等待时长。
@@ -253,6 +266,13 @@ impl PickerTool {
         ui.label(RichText::new(label).color(theme::TEXT));
 
         ui.add_space(6.0);
+        widgets::toggle_row(
+            ui,
+            "始终置顶",
+            "抽取窗口始终显示在其他窗口之上",
+            &mut cfg.topmost,
+        );
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
                 .button("导入名单到 data\\class…")
@@ -323,12 +343,7 @@ impl PickerTool {
 
     /// 绘制整个窗口。
     fn draw_window(&mut self, ctx: &Context, cfg: &mut PickerConfig, paths: &Paths) -> bool {
-        let spec =
-            FloatingWindow::new(VIEWPORT_ID, WINDOW_TITLE, vec2(WINDOW_WIDTH, WINDOW_HEIGHT))
-                .transparent(false)
-                .decorations(false)
-                .resizable(false)
-                .taskbar(true);
+        let spec = window_spec(cfg);
 
         let mut changed = false;
         let mut close_requested = false;
@@ -384,7 +399,7 @@ impl PickerTool {
         changed
     }
 
-    /// 标题栏：标题、最小化、关闭，空白处可拖动窗口。
+    /// 标题栏：标题与关闭按钮，其余空白处可拖动窗口。
     fn header(&mut self, ctx: &Context, ui: &mut Ui, rect: Rect) -> bool {
         let drag_rect =
             Rect::from_min_max(rect.min, pos2(rect.right() - BUTTONS_WIDTH, rect.bottom()));
@@ -417,11 +432,8 @@ impl PickerTool {
                         .color(theme::TEXT),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if title_button(ui, "×", "关闭").clicked() {
+                    if close_button(ui).clicked() {
                         closed = true;
-                    }
-                    if title_button(ui, "—", "最小化").clicked() {
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
                 });
             });
@@ -781,7 +793,7 @@ impl PickerTool {
             });
     }
 
-    /// 底部：开始/停止、重置与状态行。
+    /// 底部：开始/停止、重置、抽取历史与状态行。
     fn footer(&mut self, ui: &mut Ui, cfg: &PickerConfig, paths: &Paths) {
         let rolling = self.roll.is_some();
         ui.horizontal(|ui| {
@@ -802,9 +814,51 @@ impl PickerTool {
             {
                 self.reset(cfg, paths);
             }
+            let history = ui
+                .add(egui::Button::new("抽取历史").min_size(vec2(88.0, 30.0)))
+                .on_hover_text("查看最近的抽取记录（最多 50 条）");
+            egui::Popup::menu(&history)
+                .id(egui::Id::new("class_tools.picker.history"))
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .width(HISTORY_POPUP_WIDTH)
+                .show(|ui| {
+                    self.history_popup(ui, paths);
+                });
         });
         ui.add_space(4.0);
         self.status(ui, cfg);
+    }
+
+    /// 抽取历史弹窗：最近 5 行滚动列表（最新在前）与“清空历史”。
+    fn history_popup(&mut self, ui: &mut Ui, paths: &Paths) {
+        ui.set_min_width(HISTORY_POPUP_WIDTH);
+        if self.state.history.is_empty() {
+            ui.label(
+                RichText::new("暂无抽取历史")
+                    .small()
+                    .color(theme::TEXT_WEAK),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("class_tools.picker.history.list")
+                .max_height(HISTORY_ROW_HEIGHT * HISTORY_VISIBLE_ROWS as f32)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for record in &self.state.history {
+                        history_row(ui, record);
+                    }
+                });
+        }
+        ui.separator();
+        let can_clear = !self.state.history.is_empty();
+        if ui
+            .add_enabled(can_clear, egui::Button::new("清空历史").small())
+            .on_hover_text("仅清空抽取历史，不影响当前数据源的已抽取名单")
+            .clicked()
+        {
+            self.clear_history(paths);
+        }
     }
 
     /// 状态行：候选/已抽取人数、提示与非法记录摘要。
@@ -910,7 +964,7 @@ impl PickerTool {
         };
     }
 
-    /// 结束抽取：抽取最终结果并写入已抽取记录。
+    /// 结束抽取：抽取最终结果、追加抽取历史并写入已抽取记录。
     fn finish(&mut self, cfg: &PickerConfig, paths: &Paths) {
         let Some(roll) = self.roll.take() else {
             return;
@@ -934,17 +988,43 @@ impl PickerTool {
         let key = cfg.source.trim();
         if !key.is_empty() && !ids.is_empty() {
             self.state.add_drawn(key, &ids);
-            if let Err(err) = self.state.save(paths) {
-                log::warn!("保存班级抽取记录失败：{err}");
-                self.notice = format!("抽取完成 {planned} 人，但保存记录失败：{err}");
-                return;
-            }
+        }
+        // 每次产生最终结果追加一条历史（抽取中只在此处追加，每次抽取只调用一次 finish）
+        if !self.results.is_empty() {
+            self.state.add_history(DrawRecord {
+                time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                source: display_name(&cfg.source),
+                names: self.results.clone(),
+            });
+        }
+        if let Err(err) = self.state.save(paths) {
+            log::warn!("保存班级抽取记录失败：{err}");
+            self.notice = format!("抽取完成 {planned} 人，但保存记录失败：{err}");
+            return;
         }
         self.notice = if planned < roll.slots {
             format!("候选不足，仅抽取 {planned} 人")
         } else {
             format!("抽取完成：{planned} 人")
         };
+    }
+
+    /// 清空抽取历史（不影响已抽取名单）。
+    fn clear_history(&mut self, paths: &Paths) {
+        if self.state.history.is_empty() {
+            return;
+        }
+        self.state.clear_history();
+        match self.state.save(paths) {
+            Ok(()) => {
+                log::info!("已清空班级抽取历史");
+                self.notice = "已清空抽取历史".to_string();
+            }
+            Err(err) => {
+                log::warn!("清空班级抽取历史失败：{err}");
+                self.notice = format!("清空历史失败：{err}");
+            }
+        }
     }
 
     /// 重置当前数据源的已抽取记录。
@@ -1025,14 +1105,58 @@ impl PickerTool {
     }
 }
 
-/// 标题栏小按钮（无边框，悬停显示说明）。
-fn title_button(ui: &mut Ui, text: &str, tooltip: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(theme::TEXT))
-            .frame(false)
-            .min_size(vec2(TITLE_BUTTON_SIZE[0], TITLE_BUTTON_SIZE[1])),
+/// 抽取窗口描述：固定尺寸、无系统边框、不透明，始终置顶跟随配置 `topmost`。
+fn window_spec(cfg: &PickerConfig) -> FloatingWindow {
+    FloatingWindow::new(VIEWPORT_ID, WINDOW_TITLE, vec2(WINDOW_WIDTH, WINDOW_HEIGHT))
+        .transparent(false)
+        .decorations(false)
+        .always_on_top(cfg.topmost)
+        .resizable(false)
+        .taskbar(true)
+}
+
+/// 标题栏关闭按钮：危险色圆角填充 + 居中白色 X 图标，悬停提亮。
+fn close_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(CLOSE_BUTTON_SIZE[0], CLOSE_BUTTON_SIZE[1]),
+        Sense::click(),
+    );
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("关闭");
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            theme::DANGER.lerp_to_gamma(Color32::WHITE, 0.18)
+        } else {
+            theme::DANGER
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(CLOSE_BUTTON_RADIUS), fill);
+        icons::paint(
+            painter,
+            Rect::from_center_size(rect.center(), vec2(CLOSE_ICON_SIZE, CLOSE_ICON_SIZE)),
+            Icon::Close,
+            Color32::WHITE,
+            2.2,
+        );
+    }
+    response
+}
+
+/// 抽取历史单行：`时间 · 数据源 · 姓名以“、”连接`，过长截断，悬停显示完整内容。
+fn history_row(ui: &mut Ui, record: &DrawRecord) {
+    let names = if record.names.is_empty() {
+        "—".to_string()
+    } else {
+        record.names.join("、")
+    };
+    let text = format!("{} · {} · {}", record.time, record.source, names);
+    let width = (ui.available_width() - 4.0).max(80.0);
+    ui.add_sized(
+        vec2(width, HISTORY_ROW_HEIGHT),
+        egui::Label::new(RichText::new(&text).small().color(theme::TEXT)).truncate(),
     )
-    .on_hover_text(tooltip)
+    .on_hover_text(text);
 }
 
 /// 主操作按钮（强调色填充）。
@@ -1311,5 +1435,230 @@ mod tests {
             Some(2),
             "名单应已解析"
         );
+    }
+
+    #[test]
+    fn finish_appends_history_once_per_draw() {
+        let paths = temp_paths("history-append");
+        let (mut tool, cfg) = draw_once(&paths, "名单.csv");
+        assert_eq!(tool.results.len(), 1);
+        assert_eq!(tool.state.history.len(), 1, "产生最终结果时追加一条历史");
+        let record = &tool.state.history[0];
+        assert_eq!(record.time.len(), 19, "时间格式为 YYYY-MM-DD HH:MM:SS");
+        assert!(record.time.as_bytes()[4] == b'-' && record.time.as_bytes()[10] == b' ');
+        assert_eq!(record.source, "名单.csv", "source 为数据源显示名");
+        assert_eq!(record.names, tool.results, "names 为最终抽取的姓名");
+
+        // 滚动结束已追加；再次调用 finish（无进行中的抽取）不会重复追加
+        tool.finish(&cfg, &paths);
+        assert_eq!(tool.state.history.len(), 1, "finish 不会重复追加历史");
+
+        // 滚动过程中不追加，结束才追加
+        tool.start(&cfg);
+        tool.finish(&cfg, &paths);
+        tool.finish(&cfg, &paths);
+        assert_eq!(tool.state.history.len(), 2, "每次抽取只追加一条");
+        assert_eq!(tool.state.history[0].names, tool.results, "最新记录在最前");
+    }
+
+    #[test]
+    fn reset_keeps_history_and_persists_it() {
+        let paths = temp_paths("reset-history");
+        let (mut tool, cfg) = draw_once(&paths, "名单.csv");
+        assert_eq!(tool.state.history.len(), 1);
+        let history = tool.state.history.clone();
+
+        tool.reset(&cfg, &paths);
+        assert_eq!(tool.state.drawn_count(&cfg.source), 0, "已抽取名单被重置");
+        assert_eq!(tool.state.history, history, "重置不清空历史");
+
+        let loaded = PickerState::load(&paths);
+        assert_eq!(loaded.history, history, "历史已写入状态文件");
+        assert_eq!(loaded.drawn_count(&cfg.source), 0);
+    }
+
+    #[test]
+    fn history_persists_and_clear_history_syncs_state() {
+        let paths = temp_paths("history-clear");
+        let (mut tool, cfg) = draw_once(&paths, "名单.csv");
+        let history = tool.state.history.clone();
+        assert_eq!(
+            PickerState::load(&paths).history,
+            history,
+            "历史应在抽取结束后落盘"
+        );
+
+        tool.clear_history(&paths);
+        assert!(tool.state.history.is_empty(), "清空历史后内存状态同步");
+        let loaded = PickerState::load(&paths);
+        assert!(loaded.history.is_empty(), "清空历史后落盘同步");
+        assert_eq!(
+            loaded.drawn_count(&cfg.source),
+            1,
+            "清空历史不影响已抽取名单"
+        );
+    }
+
+    #[test]
+    fn history_popup_renders_without_panic() {
+        let paths = temp_paths("history-popup");
+        let mut tool = PickerTool::new();
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(WINDOW_WIDTH, WINDOW_HEIGHT));
+
+        // 空历史：显示“暂无抽取历史”
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tool.history_popup(ui, &paths);
+                });
+            },
+        );
+
+        // 超过上限的历史：裁剪为 50 条，含长姓名与多姓名
+        for index in 0..(state::HISTORY_LIMIT + 10) {
+            tool.state.add_history(DrawRecord {
+                time: format!("2026-12-25 10:{index:02}:00"),
+                source: "名单.csv".to_string(),
+                names: vec![
+                    "张三".to_string(),
+                    "一个非常非常非常非常非常非常长的姓名".to_string(),
+                ],
+            });
+        }
+        assert_eq!(tool.state.history.len(), state::HISTORY_LIMIT);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tool.history_popup(ui, &paths);
+                });
+            },
+        );
+    }
+
+    /// 在指定屏幕尺寸下无视口地运行一帧面板绘制。
+    fn run_panel(
+        ctx: &Context,
+        tool: &mut PickerTool,
+        cfg: &mut PickerConfig,
+        paths: &Paths,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = tool.draw_panel(ctx, ui, cfg, paths);
+            });
+        })
+    }
+
+    fn no_minimize_command(output: &egui::FullOutput) -> bool {
+        output.viewport_output.values().all(|viewport| {
+            !viewport
+                .commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Minimized(_)))
+        })
+    }
+
+    #[test]
+    fn title_bar_has_only_close_button() {
+        let paths = temp_paths("titlebar");
+        std::fs::write(
+            paths.data_sub("class").join("名单.csv"),
+            "id,name\n1,张三\n2,李四\n",
+        )
+        .expect("写入示例名单");
+        let mut tool = PickerTool::new();
+        tool.open();
+        let mut cfg = PickerConfig::default();
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(WINDOW_WIDTH, WINDOW_HEIGHT));
+        let input = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        // 首帧布局并确认标题栏不再发送最小化命令
+        let output = run_panel(&ctx, &mut tool, &mut cfg, &paths, input());
+        assert!(no_minimize_command(&output), "标题栏不应再有最小化命令");
+
+        // 点击旧最小化按钮所在区域（标题栏拖动区）：不产生最小化命令，窗口保持打开
+        let old_minimize = pos2(
+            screen.right() - PADDING - CLOSE_BUTTON_SIZE[0] - 14.0,
+            screen.top() + HEADER_HEIGHT / 2.0,
+        );
+        let mut clicked = input();
+        clicked.events = vec![
+            egui::Event::PointerMoved(old_minimize),
+            egui::Event::PointerButton {
+                pos: old_minimize,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos: old_minimize,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        let output = run_panel(&ctx, &mut tool, &mut cfg, &paths, clicked);
+        assert!(no_minimize_command(&output), "旧最小化位置不再触发最小化");
+        assert!(tool.is_open(), "点击标题栏空白处不会关闭窗口");
+
+        // 悬停帧：关闭按钮位于标题栏右侧内边距内
+        let close_center = pos2(
+            screen.right() - PADDING - CLOSE_BUTTON_SIZE[0] / 2.0,
+            screen.top() + HEADER_HEIGHT / 2.0,
+        );
+        let mut hover = input();
+        hover.events = vec![egui::Event::PointerMoved(close_center)];
+        let _ = run_panel(&ctx, &mut tool, &mut cfg, &paths, hover);
+
+        // 点击关闭按钮：只关闭窗口，不产生最小化命令
+        let mut click = input();
+        click.events = vec![
+            egui::Event::PointerMoved(close_center),
+            egui::Event::PointerButton {
+                pos: close_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos: close_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        let output = run_panel(&ctx, &mut tool, &mut cfg, &paths, click);
+        assert!(no_minimize_command(&output), "关闭按钮点击不应触发最小化");
+        assert!(!tool.is_open(), "点击关闭按钮应关闭窗口");
+    }
+
+    #[test]
+    fn window_spec_follows_topmost_config() {
+        let mut cfg = PickerConfig::default();
+        assert!(cfg.topmost, "默认始终置顶");
+        let spec = window_spec(&cfg);
+        assert!(spec.always_on_top, "topmost 为真时窗口应始终置顶");
+        assert_eq!(spec.id, VIEWPORT_ID);
+        assert!(!spec.resizable);
+        assert!(!spec.decorations);
+        assert!(spec.taskbar);
+
+        cfg.topmost = false;
+        let spec = window_spec(&cfg);
+        assert!(!spec.always_on_top, "topmost 为假时窗口不置顶");
     }
 }

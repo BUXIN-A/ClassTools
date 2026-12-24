@@ -6,9 +6,9 @@
 ;   2) 再执行打包脚本：scripts\package.ps1（自动查找 ISCC 并编译本脚本）
 ;      或手动编译：
 ;        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\ClassTools.iss
-;   3) 产物：dist\ClassTools-v3.0.0-win64-Setup.exe
+;   3) 产物：dist\ClassTools-v3.0.1-win64-Setup.exe
 ;
-; 版本号默认 3.0.0；打包脚本会通过 /DMyAppVersion=x.y.z 覆盖为 Cargo.toml 中的版本，
+; 版本号默认 3.0.1；打包脚本会通过 /DMyAppVersion=x.y.z 覆盖为 Cargo.toml 中的版本，
 ; 保证安装包与程序版本一致。
 ;
 ; 注意：本文件含中文，必须保存为 UTF-8 with BOM，否则 Inno Setup 会按本地代码页解析。
@@ -26,7 +26,7 @@
 ; =============================================================================
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
+  #define MyAppVersion "3.0.1"
 #endif
 
 #define MyAppName "ClassTools"

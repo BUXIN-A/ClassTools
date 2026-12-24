@@ -1,10 +1,22 @@
-//! 窗口定位工具：九宫格锚点、主屏工作区与边界约束。
+//! 窗口工具：九宫格锚点、主屏工作区、边界约束与圆角窗口区域。
 
-use egui::{Pos2, Rect, Vec2, pos2};
-use windows::Win32::Foundation::RECT;
+use std::cell::{Cell, RefCell};
+
+use egui::{Context, Pos2, Rect, Vec2, pos2};
+use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    FindWindowW, GetPropW, GetWindowRect, GetWindowThreadProcessId, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetPropW, SystemParametersInfoW,
 };
+use windows::core::{HSTRING, PCWSTR, w};
+
+/// 窗口属性名：记录已应用到该窗口的区域半径 + 1（1 表示已清除为方角）。
+///
+/// 用于识别“系统复用了同一数值的新 HWND”：新建窗口没有该属性，
+/// 缓存命中时会重新设置区域，避免关闭再打开浮窗后圆角丢失。
+const REGION_PROP: PCWSTR = w!("ClassTools.RoundedRegion");
 
 /// 获取主显示器工作区（**物理像素**）。
 ///
@@ -71,6 +83,175 @@ pub fn clamp_to_work_area(pos: Pos2, size: Vec2, work_area: Rect) -> Pos2 {
         pos.x.clamp(work_area.left(), max_x),
         pos.y.clamp(work_area.top(), max_y),
     )
+}
+
+/// 对标题为 `title` 的本进程浮窗应用圆角窗口区域（Win32 `SetWindowRgn`）。
+///
+/// egui/wgpu 的透明浮窗在 DX12/Vulkan 表面不支持透明合成，圆角外会呈现黑底；
+/// 这里用窗口区域裁掉圆角外像素，让桌面直接透出，不依赖 GPU 透明。
+///
+/// - 按 `title` 查找窗口并校验进程 id；首帧窗口未就绪时静默返回，下一帧自动重试；
+/// - `radius_points <= 0.5` 时清除区域（方角）；
+/// - 半径按 `pixels_per_point` 换算为物理像素，并夹在 `0..=min(w, h) / 2`；
+/// - 同一窗口的尺寸与半径未变化时直接返回，不重复调用系统接口。
+pub fn apply_rounded_region(ctx: &Context, title: &str, radius_points: f32) {
+    let Some(hwnd) = find_own_window(title) else {
+        return;
+    };
+    let mut rect = RECT::default();
+    // SAFETY: `rect` 指向栈上的有效 RECT，系统只写入该结构。
+    if unsafe { GetWindowRect(hwnd, std::ptr::addr_of_mut!(rect)) }.is_err() {
+        return;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let params = region_params(radius_points, ctx.pixels_per_point(), width, height);
+    let radius = params.map_or(0, |(_, _, ellipse_w, _)| ellipse_w / 2);
+    let state = RegionState {
+        hwnd: hwnd.0 as isize,
+        width,
+        height,
+        radius,
+    };
+    if is_applied(hwnd, state) {
+        return;
+    }
+
+    let ok = match params {
+        Some((right, bottom, ellipse_w, ellipse_h)) => {
+            apply_region(hwnd, right, bottom, ellipse_w, ellipse_h)
+        }
+        None => clear_region(hwnd),
+    };
+    if ok {
+        mark_applied(hwnd, state);
+    } else if !FAILURE_LOGGED.with(|logged| logged.replace(true)) {
+        log::debug!("应用圆角窗口区域失败（{title}，{width}x{height}，半径 {radius}px）");
+    }
+}
+
+/// 清除标题为 `title` 的本进程窗口的圆角区域（恢复方角），备用接口。
+pub fn clear_rounded_region(title: &str) {
+    let Some(hwnd) = find_own_window(title) else {
+        return;
+    };
+    let key = hwnd.0 as isize;
+    REGIONS.with(|regions| regions.borrow_mut().retain(|entry| entry.hwnd != key));
+    if clear_region(hwnd) {
+        set_marker(hwnd, 0);
+    }
+}
+
+/// 计算 `CreateRoundRectRgn` 参数：窗口尺寸为物理像素，`radius_points` 为逻辑像素。
+///
+/// 返回 `(right, bottom, 椭圆宽, 椭圆高)`；半径换算后小于 1 像素或尺寸无效时返回
+/// `None`（按方角处理）。半径夹在 `0..=min(width, height) / 2`。
+fn region_params(
+    radius_points: f32,
+    ppp: f32,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if radius_points <= 0.5 || width <= 0 || height <= 0 || !ppp.is_finite() || ppp <= 0.0 {
+        return None;
+    }
+    let max_radius = width.min(height) / 2;
+    if max_radius <= 0 {
+        return None;
+    }
+    let radius = (radius_points * ppp).round() as i32;
+    let radius = radius.clamp(0, max_radius);
+    if radius <= 0 {
+        return None;
+    }
+    Some((width + 1, height + 1, radius * 2, radius * 2))
+}
+
+/// 单个窗口最近一次成功设置的区域状态；`radius == 0` 表示无区域（方角）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RegionState {
+    hwnd: isize,
+    width: i32,
+    height: i32,
+    radius: i32,
+}
+
+thread_local! {
+    /// 各窗口最近一次设置的区域状态（按 hwnd 分别缓存，多浮窗不会互相顶掉）。
+    static REGIONS: RefCell<Vec<RegionState>> = const { RefCell::new(Vec::new()) };
+    /// 失败日志只记录一次，避免每帧刷屏。
+    static FAILURE_LOGGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 按标题查找属于当前进程的窗口；同名但属于其它进程的窗口不算。
+fn find_own_window(title: &str) -> Option<HWND> {
+    let title = HSTRING::from(title);
+    // SAFETY: 仅按标题查询窗口，类名为空表示不限；标题在调用期间有效。
+    let hwnd = unsafe { FindWindowW(PCWSTR::null(), &title) }.ok()?;
+    let mut process = 0u32;
+    // SAFETY: 输出参数指向栈上的有效 u32。
+    unsafe { GetWindowThreadProcessId(hwnd, Some(std::ptr::addr_of_mut!(process))) };
+    // SAFETY: 无参数、无副作用的查询。
+    let current = unsafe { GetCurrentProcessId() };
+    (process != 0 && process == current).then_some(hwnd)
+}
+
+/// 缓存命中：状态相同且窗口属性仍标记为同一半径（排除 HWND 被系统复用的情况）。
+fn is_applied(hwnd: HWND, state: RegionState) -> bool {
+    let cached = REGIONS.with(|regions| regions.borrow().contains(&state));
+    if !cached {
+        return false;
+    }
+    // SAFETY: 只读取本模块写入的整数窗口属性，不触碰指针。
+    let marker = unsafe { GetPropW(hwnd, REGION_PROP) };
+    marker.0 as usize == encode_marker(state.radius)
+}
+
+/// 记录已应用的区域状态并写入窗口属性标记。
+fn mark_applied(hwnd: HWND, state: RegionState) {
+    REGIONS.with(|regions| {
+        let mut regions = regions.borrow_mut();
+        match regions.iter_mut().find(|entry| entry.hwnd == state.hwnd) {
+            Some(entry) => *entry = state,
+            None => regions.push(state),
+        }
+    });
+    set_marker(hwnd, state.radius);
+}
+
+/// 写入窗口属性标记（半径 0 编码为 1，未设置时为 0）。
+fn set_marker(hwnd: HWND, radius: i32) {
+    let value = encode_marker(radius) as *mut core::ffi::c_void;
+    // SAFETY: 仅在本进程窗口上保存一个整数编码值，不持有任何指针。
+    let _ = unsafe { SetPropW(hwnd, REGION_PROP, Some(HANDLE(value))) };
+}
+
+fn encode_marker(radius: i32) -> usize {
+    radius.max(0) as usize + 1
+}
+
+/// 创建圆角矩形区域并交给窗口；失败时释放区域避免 GDI 泄漏。
+fn apply_region(hwnd: HWND, right: i32, bottom: i32, ellipse_w: i32, ellipse_h: i32) -> bool {
+    // SAFETY: 仅按参数创建 GDI 区域，不访问其它共享状态。
+    let region = unsafe { CreateRoundRectRgn(0, 0, right, bottom, ellipse_w, ellipse_h) };
+    if region.is_invalid() {
+        return false;
+    }
+    // SAFETY: `hwnd` 已校验属于本进程；成功后区域所有权归系统，不再由调用方释放。
+    let ok = unsafe { SetWindowRgn(hwnd, Some(region), true) } != 0;
+    if !ok {
+        // SAFETY: 设置失败时区域仍归调用方所有，必须删除以免泄漏。
+        unsafe {
+            let _ = DeleteObject(region.into());
+        }
+    }
+    ok
+}
+
+/// 移除窗口区域（方角）；系统负责释放原有区域。
+fn clear_region(hwnd: HWND) -> bool {
+    // SAFETY: `hwnd` 已校验属于本进程；`None` 表示取消区域，系统重新绘制窗口。
+    unsafe { SetWindowRgn(hwnd, None, true) != 0 }
 }
 
 #[cfg(test)]
@@ -152,5 +333,42 @@ mod tests {
             clamp_to_work_area(pos2(100.0, 100.0), size, area()),
             pos2(100.0, 100.0)
         );
+    }
+
+    #[test]
+    fn region_params_scales_with_dpi() {
+        // 100% DPI：12 points → 12 物理像素
+        assert_eq!(region_params(12.0, 1.0, 800, 600), Some((801, 601, 24, 24)));
+        // 150% DPI：12 points → 18 物理像素
+        assert_eq!(
+            region_params(12.0, 1.5, 1200, 900),
+            Some((1201, 901, 36, 36))
+        );
+        // 125% DPI：10 * 1.25 = 12.5 → 四舍五入 13 物理像素
+        assert_eq!(
+            region_params(10.0, 1.25, 400, 300),
+            Some((401, 301, 26, 26))
+        );
+    }
+
+    #[test]
+    fn region_params_clamps_radius_to_half_short_side() {
+        // 高度 80 → 半径上限 40（椭圆直径 80）
+        assert_eq!(region_params(60.0, 1.0, 400, 80), Some((401, 81, 80, 80)));
+        // 高 DPI 换算后超过上限同样夹紧
+        assert_eq!(region_params(24.0, 3.0, 400, 80), Some((401, 81, 80, 80)));
+    }
+
+    #[test]
+    fn region_params_returns_none_for_square_or_invalid() {
+        assert_eq!(region_params(0.0, 1.0, 400, 80), None);
+        assert_eq!(region_params(-1.0, 1.0, 400, 80), None);
+        assert_eq!(region_params(0.5, 1.0, 400, 80), None);
+        // 0.51 * 0.5 = 0.255 → 不足 1 物理像素，按方角处理
+        assert_eq!(region_params(0.51, 0.5, 400, 80), None);
+        // 无效尺寸与缩放比
+        assert_eq!(region_params(12.0, 1.0, 0, 80), None);
+        assert_eq!(region_params(12.0, 1.0, 400, 0), None);
+        assert_eq!(region_params(12.0, 0.0, 400, 80), None);
     }
 }
