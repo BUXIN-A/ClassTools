@@ -112,6 +112,7 @@ installer/ scripts/         安装脚本与打包/图标生成脚本
 - `ModuleCtx::save_module_config` 之后有 300ms 节流落盘；启动阶段写入的配置不会重复落盘。
 - 托盘/管理器关闭窗口只是收进托盘（最小化 + 不占任务栏）；退出走托盘菜单或关于页按钮，保存配置后立即 `process::exit(0)`，不要依赖 `on_exit`。
 - 悬浮球为原生分层窗口，`WM_LBUTTONDOWN/MOUSEMOVE/LBUTTONUP` 手动拖动（禁止 `SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)` 模态循环，会卡死）；透明像素天然点击穿透。
+- 通过不激活窗口（如悬浮球）打开的窗口可能没有前台焦点，egui 的 `ViewportCommand::StartDrag` 在无焦点时会被跳过；这类窗口（如班级抽取）使用 `core::window::ManualDrag`（Win32 `GetCursorPos` + `SetWindowPos`）手动拖动，并在首次显示时请求一次焦点。
 - 黑板掌拒通过窗口子类化拦截 `WM_POINTER*`，回调只写全局缓冲，界面线程每帧 `drain`，不要在回调里访问 UI 状态。
 - 设置页使用克隆配置时，返回值/前后比较必须判断是否变化，否则改动不会保存。
 - 不要与旧版 C++ 代码混用：旧实现保留在 `countdown` 分支，`main` 分支仅 Rust。

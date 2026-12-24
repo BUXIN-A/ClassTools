@@ -3,12 +3,13 @@
 use std::cell::{Cell, RefCell};
 
 use egui::{Context, Pos2, Rect, Vec2, pos2};
-use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetPropW, GetWindowRect, GetWindowThreadProcessId, SPI_GETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetPropW, SystemParametersInfoW,
+    FindWindowW, GetCursorPos, GetPropW, GetWindowRect, GetWindowThreadProcessId, SPI_GETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetPropW,
+    SetWindowPos, SystemParametersInfoW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -181,6 +182,113 @@ thread_local! {
     static REGIONS: RefCell<Vec<RegionState>> = const { RefCell::new(Vec::new()) };
     /// 失败日志只记录一次，避免每帧刷屏。
     static FAILURE_LOGGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 手动拖动本进程窗口（Win32 `GetCursorPos` + `SetWindowPos`）。
+///
+/// 不依赖 egui/winit 的 `ViewportCommand::StartDrag`：后者要求窗口已获得焦点，
+/// 而且通过系统标题栏模态循环拖动在部分场景下会失败（例如悬浮球（不激活窗口）
+/// 打开的班级抽取窗口，或 `StartDrag` 进入系统循环后状态未复位）。
+/// 这里在 `drag_started` 时记录窗口左上角与光标屏幕坐标，每帧按光标位移
+/// 直接移动窗口，不进入模态循环，也不需要焦点。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ManualDrag {
+    /// 目标窗口句柄（`isize` 保存，0 表示未开始）。
+    hwnd: isize,
+    /// 开始拖动时窗口左上角（物理像素）。
+    origin: (i32, i32),
+    /// 开始拖动时光标屏幕坐标（物理像素）。
+    start_cursor: (i32, i32),
+    /// 上一次已应用的目标位置。
+    last: (i32, i32),
+    /// 是否正在拖动。
+    moving: bool,
+}
+
+impl ManualDrag {
+    /// 创建未激活的拖动状态。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 是否正在拖动。
+    pub fn is_moving(&self) -> bool {
+        self.moving
+    }
+
+    /// 开始拖动标题为 `title` 的本进程窗口；窗口/光标尚未就绪时返回 `false`。
+    pub fn begin(&mut self, title: &str) -> bool {
+        if self.moving {
+            return true;
+        }
+        let Some(hwnd) = find_own_window(title) else {
+            return false;
+        };
+        let mut rect = RECT::default();
+        // SAFETY: `rect` 指向栈上的有效 RECT，仅查询窗口矩形。
+        if unsafe { GetWindowRect(hwnd, std::ptr::addr_of_mut!(rect)) }.is_err() {
+            return false;
+        }
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` 指向栈上的有效 POINT，仅查询光标屏幕坐标。
+        if unsafe { GetCursorPos(std::ptr::addr_of_mut!(cursor)) }.is_err() {
+            return false;
+        }
+        self.hwnd = hwnd.0 as isize;
+        self.origin = (rect.left, rect.top);
+        self.start_cursor = (cursor.x, cursor.y);
+        self.last = self.origin;
+        self.moving = true;
+        true
+    }
+
+    /// 按当前光标位置移动窗口；返回本帧是否实际调用了移动。
+    pub fn update(&mut self) -> bool {
+        if !self.moving || self.hwnd == 0 {
+            return false;
+        }
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` 指向栈上的有效 POINT，仅查询光标屏幕坐标。
+        if unsafe { GetCursorPos(std::ptr::addr_of_mut!(cursor)) }.is_err() {
+            return false;
+        }
+        let target = drag_target(self.origin, self.start_cursor, (cursor.x, cursor.y));
+        if target == self.last {
+            return false;
+        }
+        self.last = target;
+        let hwnd = HWND(self.hwnd as *mut core::ffi::c_void);
+        // SAFETY: hwnd 来自本进程窗口；不改变大小与 Z 序，不抢焦点。
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                target.0,
+                target.1,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .is_ok()
+    }
+
+    /// 结束拖动并清空状态。
+    pub fn end(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// 拖动目标窗口左上角 = 起始左上角 + 光标位移（物理像素）。
+pub fn drag_target(origin: (i32, i32), start_cursor: (i32, i32), cursor: (i32, i32)) -> (i32, i32) {
+    (
+        origin
+            .0
+            .saturating_add(cursor.0.saturating_sub(start_cursor.0)),
+        origin
+            .1
+            .saturating_add(cursor.1.saturating_sub(start_cursor.1)),
+    )
 }
 
 /// 按标题查找属于当前进程的窗口；同名但属于其它进程的窗口不算。
@@ -370,5 +478,29 @@ mod tests {
         assert_eq!(region_params(12.0, 1.0, 0, 80), None);
         assert_eq!(region_params(12.0, 1.0, 400, 0), None);
         assert_eq!(region_params(12.0, 0.0, 400, 80), None);
+    }
+
+    #[test]
+    fn drag_target_follows_cursor_delta() {
+        // 光标向右下移动 (30, -20)：窗口左上角同向移动
+        assert_eq!(drag_target((100, 200), (500, 400), (530, 380)), (130, 180));
+        // 光标未动：窗口不动
+        assert_eq!(drag_target((100, 200), (500, 400), (500, 400)), (100, 200));
+        // 反向拖动与极端坐标不溢出
+        assert_eq!(drag_target((0, 0), (10, 10), (-50, 40)), (-60, 30));
+        assert_eq!(
+            drag_target((i32::MAX, i32::MIN), (0, 0), (10, -10)),
+            (i32::MAX, i32::MIN)
+        );
+    }
+
+    #[test]
+    fn manual_drag_starts_idle_and_resets_on_end() {
+        let mut drag = ManualDrag::new();
+        assert!(!drag.is_moving());
+        // 未开始时更新是安全的空操作
+        assert!(!drag.update());
+        drag.end();
+        assert!(!drag.is_moving());
     }
 }

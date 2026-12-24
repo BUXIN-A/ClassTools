@@ -12,11 +12,11 @@ ClassTools 是一个用 Rust + egui 编写的 Windows 桌面班级工具集：�
 
 ### 便携版
 
-解压 `ClassTools-v3.0.1-win64.zip` 到任意可写目录，运行 `ClassTools.exe`。首次运行会在程序目录自动创建 `config.json` 与 `data\`、`temp\`、`log\`。
+解压 `ClassTools-v3.0.2-win64.zip` 到任意可写目录，运行 `ClassTools.exe`。首次运行会在程序目录自动创建 `config.json` 与 `data\`、`temp\`、`log\`。
 
 ### 安装程序
 
-运行 `ClassTools-v3.0.1-win64-Setup.exe`：
+运行 `ClassTools-v3.0.2-win64-Setup.exe`：
 
 - 默认安装到 `%LOCALAPPDATA%\Programs\ClassTools`，当前用户安装，无需管理员权限
 - 可创建开始菜单与桌面快捷方式，安装完成后可勾选直接启动
@@ -273,7 +273,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipInstaller
 - 未安装 Inno Setup 6 时打包脚本会打印手动编译命令，也可自行执行：
 
 ```powershell
-& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=3.0.1 installer\ClassTools.iss
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=3.0.2 installer\ClassTools.iss
 ```
 
 ---

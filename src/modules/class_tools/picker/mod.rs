@@ -32,6 +32,7 @@ use egui::{
 
 use crate::core::paths::Paths;
 use crate::core::theme;
+use crate::core::window::ManualDrag;
 use crate::ui::floating::{self, FloatingWindow};
 use crate::ui::icons::{self, Icon};
 use crate::ui::widgets;
@@ -96,8 +97,10 @@ struct Roll {
 pub struct PickerTool {
     /// 窗口是否打开。
     open: bool,
-    /// 是否已向系统发送开始拖动命令。
-    dragging: bool,
+    /// 手动拖动状态（Win32 光标位移移动窗口，不依赖窗口焦点）。
+    drag: ManualDrag,
+    /// 首次显示时请求一次焦点（从悬浮球打开时窗口可能未获得前台）。
+    focus_pending: bool,
     /// 最近一次拿到的路径服务（设置页没有路径参数，这里缓存复用）。
     paths: Option<Paths>,
     /// `data\class` 下的数据源文件名。
@@ -147,7 +150,8 @@ impl PickerTool {
     pub fn new() -> Self {
         Self {
             open: false,
-            dragging: false,
+            drag: ManualDrag::new(),
+            focus_pending: false,
             paths: None,
             sources: Vec::new(),
             sources_loaded: false,
@@ -177,6 +181,7 @@ impl PickerTool {
     /// 打开窗口：下次绘制时重新解析数据源。
     pub fn open(&mut self) {
         self.open = true;
+        self.focus_pending = true;
         self.loaded_for = None;
         self.sources_loaded = false;
         log::info!("班级抽取窗口已打开");
@@ -191,7 +196,8 @@ impl PickerTool {
             log::info!("班级抽取窗口已关闭");
         }
         self.open = false;
-        self.dragging = false;
+        self.drag.end();
+        self.focus_pending = false;
         self.roll = None;
         self.rolling_names.clear();
         self.last_scroll = None;
@@ -348,6 +354,11 @@ impl PickerTool {
         let mut changed = false;
         let mut close_requested = false;
         floating::show(ctx, &spec, |ctx, ui| {
+            // 从悬浮球（不激活窗口）打开时窗口可能没有前台焦点：首次显示主动请求一次
+            if self.focus_pending {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                self.focus_pending = false;
+            }
             // 系统关闭请求（Alt+F4、任务栏关闭）只隐藏窗口，不退出程序
             if ctx.input(|input| input.viewport().close_requested()) {
                 close_requested = true;
@@ -400,6 +411,9 @@ impl PickerTool {
     }
 
     /// 标题栏：标题与关闭按钮，其余空白处可拖动窗口。
+    ///
+    /// 拖动使用 [`ManualDrag`]（Win32 光标位移直接移动窗口），不依赖窗口焦点，
+    /// 避免 `ViewportCommand::StartDrag` 在未聚焦或置顶窗口上无效的问题。
     fn header(&mut self, ctx: &Context, ui: &mut Ui, rect: Rect) -> bool {
         let drag_rect =
             Rect::from_min_max(rect.min, pos2(rect.right() - BUTTONS_WIDTH, rect.bottom()));
@@ -408,14 +422,16 @@ impl PickerTool {
             egui::Id::new("class_tools.picker.header"),
             Sense::click_and_drag(),
         );
-        if response.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            self.dragging = true;
+        if response.drag_started() && self.drag.begin(WINDOW_TITLE) {
+            log::debug!("班级抽取窗口开始拖动");
         }
-        if self.dragging
-            && (response.drag_stopped() || ctx.input(|input| input.pointer.any_released()))
-        {
-            self.dragging = false;
+        if self.drag.is_moving() {
+            self.drag.update();
+            let released = response.drag_stopped()
+                || ctx.input(|input| input.pointer.any_released() || !input.pointer.any_down());
+            if released {
+                self.drag.end();
+            }
         }
 
         let mut closed = false;
